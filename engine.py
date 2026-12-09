@@ -1,0 +1,875 @@
+"""
+Stock Signal Engine - NSE (India)
+---------------------------------
+Pulls prices, fundamentals and news for 200+ NSE stocks, computes technical
+indicators, scores each stock (technical + fundamental + news sentiment) and
+produces BUY / EXIT ideas with entry zone, stop-loss and targets.
+
+Educational tool only. Not investment advice.
+"""
+from __future__ import annotations
+
+import io
+import math
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+
+try:
+    import requests
+except ImportError:  # pragma: no cover
+    requests = None
+
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# ---------------------------------------------------------------------------
+# 1. UNIVERSE
+# ---------------------------------------------------------------------------
+INDEX_CSV = {
+    "Nifty 50": "ind_nifty50list.csv",
+    "Nifty 100": "ind_nifty100list.csv",
+    "Nifty 200": "ind_nifty200list.csv",
+    "Nifty 500": "ind_nifty500list.csv",
+    "Nifty Midcap 150": "ind_niftymidcap150list.csv",
+    "Nifty Smallcap 250": "ind_niftysmallcap250list.csv",
+}
+INDEX_HOSTS = [
+    "https://archives.nseindia.com/content/indices/",
+    "https://www.niftyindices.com/IndexConstituent/",
+]
+
+# Fallback list (used only if the official NSE list cannot be downloaded).
+# Index membership changes every 6 months, so the live list is preferred.
+FALLBACK_SYMBOLS = """
+ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BAJAJ-AUTO BAJFINANCE BAJAJFINSV
+BEL BHARTIARTL CIPLA COALINDIA DRREDDY EICHERMOT ETERNAL GRASIM HCLTECH HDFCBANK
+HDFCLIFE HINDALCO HINDUNILVR ICICIBANK INDIGO INFY ITC JIOFIN JSWSTEEL KOTAKBANK LT
+M&M MARUTI MAXHEALTH NESTLEIND NTPC ONGC POWERGRID RELIANCE SBILIFE SBIN SHRIRAMFIN
+SUNPHARMA TATACONSUM TMPV TATASTEEL TCS TECHM TITAN TRENT ULTRACEMCO WIPRO
+ABB ADANIGREEN ADANIPOWER ADANIENSOL AMBUJACEM BAJAJHLDNG BANKBARODA BPCL BRITANNIA
+BOSCHLTD CANBK CGPOWER CHOLAFIN DABUR DIVISLAB DLF DMART GAIL GODREJCP HAL HAVELLS
+HINDZINC HYUNDAI ICICIGI ICICIPRULI INDHOTEL IOC IRFC JINDALSTEL LICI LODHA LTIM
+NAUKRI PIDILITIND PFC PNB RECLTD SIEMENS SHREECEM SOLARINDS TATAPOWER TORNTPHARM
+TVSMOTOR UNITDSPR VBL VEDL ZYDUSLIFE MOTHERSON SWIGGY BAJAJHFL ABCAPITAL ALKEM
+APLAPOLLO ASHOKLEY ASTRAL AUBANK AUROPHARMA BANKINDIA BDL BHARATFORG BHEL BIOCON BSE
+CDSL COFORGE COLPAL CONCOR CUMMINSIND DIXON ESCORTS EXIDEIND FEDERALBNK GLENMARK
+GMRAIRPORT GODREJPROP HDFCAMC HINDPETRO HUDCO IDEA IDFCFIRSTB INDIANB INDUSTOWER
+INDUSINDBK IRCTC IREDA JSWENERGY JUBLFOOD KALYANKJIL KEI KPITTECH LUPIN LTF MANKIND
+MARICO MAZDOCK MFSL MPHASIS MRF MUTHOOTFIN NATIONALUM NHPC NMDC NYKAA OBEROIRLTY OFSS
+OIL PAGEIND PATANJALI PAYTM PERSISTENT PETRONET PHOENIXLTD PIIND POLICYBZR POLYCAB
+PREMIERENE PRESTIGE RVNL SAIL SBICARD SJVN SONACOMS SRF SUPREMEIND SUZLON TATACOMM
+TATAELXSI TATATECH TIINDIA TORNTPOWER UNIONBANK UPL VOLTAS WAAREEENER YESBANK ACC
+APOLLOTYRE BALKRISIND BERGEPAINT BHARTIHEXA COCHINSHIP DALBHARAT GUJGASLTD IGL
+LICHSGFIN M&MFIN MOTILALOFS NAM-INDIA POONAWALLA ATGL LAURUSLABS 360ONE ANGELONE
+BLUESTARCO COROMANDEL FORTIS HEROMOTOCO ITCHOTELS JSWINFRA KAYNES MCX NTPCGREEN RADICO
+SCHAEFFLER TATAINVEST UNOMINDA ABBOTINDIA HINDCOPPER JKCEMENT NBCC TMCV
+""".split()
+
+# Short names people use in headlines -> NSE symbol
+NEWS_ALIASES = {
+    "RIL": "RELIANCE", "Reliance": "RELIANCE", "SBI": "SBIN", "State Bank": "SBIN",
+    "L&T": "LT", "Larsen": "LT", "M&M": "M&M", "Mahindra & Mahindra": "M&M",
+    "Infosys": "INFY", "TCS": "TCS", "HUL": "HINDUNILVR", "Hindustan Unilever": "HINDUNILVR",
+    "Airtel": "BHARTIARTL", "Zomato": "ETERNAL", "Eternal": "ETERNAL", "Maruti": "MARUTI",
+    "HDFC Bank": "HDFCBANK", "ICICI Bank": "ICICIBANK", "Axis Bank": "AXISBANK",
+    "Kotak": "KOTAKBANK", "Bajaj Finance": "BAJFINANCE", "Wipro": "WIPRO",
+    "HCLTech": "HCLTECH", "HCL Tech": "HCLTECH", "Tech Mahindra": "TECHM",
+    "Sun Pharma": "SUNPHARMA", "Dr Reddy": "DRREDDY", "Tata Steel": "TATASTEEL",
+    "Tata Motors": "TMPV", "Tata Power": "TATAPOWER", "Adani Enterprises": "ADANIENT",
+    "Adani Ports": "ADANIPORTS", "Asian Paints": "ASIANPAINT", "Titan": "TITAN",
+    "Coal India": "COALINDIA", "ONGC": "ONGC", "NTPC": "NTPC", "Power Grid": "POWERGRID",
+    "IndiGo": "INDIGO", "InterGlobe": "INDIGO", "Paytm": "PAYTM", "Nykaa": "NYKAA",
+    "Swiggy": "SWIGGY", "Jio Financial": "JIOFIN", "HAL": "HAL", "BEL": "BEL",
+    "Vodafone Idea": "IDEA", "Vedanta": "VEDL", "Hindalco": "HINDALCO", "JSW Steel": "JSWSTEEL",
+    "UltraTech": "ULTRACEMCO", "Nestle": "NESTLEIND", "ITC": "ITC", "Trent": "TRENT",
+    "Cipla": "CIPLA", "Eicher": "EICHERMOT", "Hero MotoCorp": "HEROMOTOCO",
+    "Bajaj Auto": "BAJAJ-AUTO", "IRCTC": "IRCTC", "IRFC": "IRFC", "RVNL": "RVNL",
+    "Suzlon": "SUZLON", "Yes Bank": "YESBANK", "LIC": "LICI", "DMart": "DMART",
+    "Avenue Supermarts": "DMART", "Dixon": "DIXON", "Polycab": "POLYCAB",
+}
+
+_NAME_DROP = re.compile(r"\b(limited|ltd\.?|corporation|corp\.?|company|co\.|\(india\)|india)\b", re.I)
+
+
+def _http_get(url: str, timeout: int = 15) -> bytes | None:
+    if requests is None:
+        return None
+    try:
+        r = requests.get(url, headers=UA, timeout=timeout)
+        if r.status_code == 200 and r.content:
+            return r.content
+    except Exception:
+        pass
+    return None
+
+
+def load_universe(index_name: str = "Nifty 200") -> tuple[pd.DataFrame, str]:
+    """Return (DataFrame[symbol, name, sector], source_note)."""
+    fname = INDEX_CSV.get(index_name, INDEX_CSV["Nifty 200"])
+    for host in INDEX_HOSTS:
+        raw = _http_get(host + fname)
+        if not raw:
+            continue
+        try:
+            df = pd.read_csv(io.BytesIO(raw))
+            df.columns = [c.strip() for c in df.columns]
+            out = pd.DataFrame({
+                "symbol": df["Symbol"].astype(str).str.strip(),
+                "name": df["Company Name"].astype(str).str.strip(),
+                "sector": df["Industry"].astype(str).str.strip(),
+            })
+            if len(out) > 10:
+                return out, f"Official {index_name} list from NSE ({len(out)} stocks)"
+        except Exception:
+            continue
+    syms = list(dict.fromkeys(FALLBACK_SYMBOLS))
+    if index_name == "Nifty 50":
+        syms = syms[:50]
+    elif index_name == "Nifty 100":
+        syms = syms[:100]
+    out = pd.DataFrame({"symbol": syms, "name": syms, "sector": "Unknown"})
+    return out, f"Built-in fallback list ({len(out)} stocks) - NSE list unreachable"
+
+
+def yahoo_symbol(nse_symbol: str) -> str:
+    return nse_symbol + ".NS"
+
+
+# ---------------------------------------------------------------------------
+# 2. DATA FETCH (prices, fundamentals, news)
+# ---------------------------------------------------------------------------
+def fetch_prices(symbols: list[str], period: str = "2y", batch: int = 50,
+                 progress=None) -> dict[str, pd.DataFrame]:
+    """Daily OHLCV for NSE symbols via Yahoo Finance. Returns {symbol: df}."""
+    import yfinance as yf
+
+    out: dict[str, pd.DataFrame] = {}
+    tickers = [yahoo_symbol(s) for s in symbols]
+    for i in range(0, len(tickers), batch):
+        chunk = tickers[i:i + batch]
+        try:
+            data = yf.download(chunk, period=period, interval="1d", group_by="ticker",
+                               auto_adjust=True, threads=True, progress=False)
+        except Exception:
+            data = None
+        if data is not None and not data.empty:
+            for t in chunk:
+                try:
+                    if isinstance(data.columns, pd.MultiIndex):
+                        if t not in data.columns.get_level_values(0):
+                            continue
+                        df = data[t].copy()
+                    else:
+                        df = data.copy()
+                    df = df.dropna(subset=["Close"])
+                    if len(df) >= 60:
+                        out[t[:-3]] = df[["Open", "High", "Low", "Close", "Volume"]]
+                except Exception:
+                    continue
+        if progress:
+            progress(min(1.0, (i + batch) / len(tickers)))
+    return out
+
+
+def fetch_index(ticker: str, period: str = "2y") -> pd.DataFrame | None:
+    import yfinance as yf
+    try:
+        df = yf.download(ticker, period=period, interval="1d", auto_adjust=True, progress=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        return df.dropna(subset=["Close"]) if not df.empty else None
+    except Exception:
+        return None
+
+
+FUND_KEYS = ["shortName", "longName", "sector", "industry", "marketCap", "trailingPE",
+             "forwardPE", "priceToBook", "returnOnEquity", "debtToEquity", "revenueGrowth",
+             "earningsGrowth", "profitMargins", "dividendYield", "targetMeanPrice",
+             "recommendationKey", "trailingEps", "bookValue", "currentPrice"]
+
+
+def _one_fundamental(sym: str) -> tuple[str, dict]:
+    import yfinance as yf
+    for attempt in range(2):
+        try:
+            info = yf.Ticker(yahoo_symbol(sym)).info or {}
+            return sym, {k: info.get(k) for k in FUND_KEYS}
+        except Exception:
+            time.sleep(1 + attempt)
+    return sym, {}
+
+
+def fetch_fundamentals(symbols: list[str], workers: int = 8, progress=None) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_one_fundamental, s) for s in symbols]
+        for n, f in enumerate(as_completed(futs), 1):
+            s, d = f.result()
+            out[s] = d
+            if progress:
+                progress(n / len(symbols))
+    return out
+
+
+MARKET_FEEDS = {
+    "Economic Times Markets": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+    "ET Stocks": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+    "Moneycontrol Markets": "https://www.moneycontrol.com/rss/marketreports.xml",
+    "Moneycontrol Business": "https://www.moneycontrol.com/rss/business.xml",
+    "Livemint Markets": "https://www.livemint.com/rss/markets",
+    "Business Standard Markets": "https://www.business-standard.com/rss/markets-106.rss",
+    "NDTV Profit": "https://feeds.feedburner.com/ndtvprofit-latest",
+}
+
+
+def _parse_feed(source: str, url: str) -> list[dict]:
+    import feedparser
+    raw = _http_get(url)
+    if not raw:
+        return []
+    feed = feedparser.parse(raw)
+    items = []
+    for e in feed.entries[:60]:
+        ts = None
+        for k in ("published_parsed", "updated_parsed"):
+            if getattr(e, k, None):
+                ts = datetime(*getattr(e, k)[:6], tzinfo=timezone.utc)
+                break
+        title = re.sub(r"\s+", " ", getattr(e, "title", "")).strip()
+        summary = re.sub(r"<[^>]+>", " ", getattr(e, "summary", "") or "")
+        summary = re.sub(r"\s+", " ", summary).strip()[:400]
+        if title:
+            items.append({"source": source, "title": title, "summary": summary,
+                          "link": getattr(e, "link", ""), "time": ts})
+    return items
+
+
+def fetch_market_news() -> list[dict]:
+    items: list[dict] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(lambda kv: _parse_feed(*kv), MARKET_FEEDS.items()):
+            items.extend(res)
+    seen, uniq = set(), []
+    for it in sorted(items, key=lambda x: x["time"] or datetime(1970, 1, 1, tzinfo=timezone.utc),
+                     reverse=True):
+        key = it["title"].lower()[:80]
+        if key not in seen:
+            seen.add(key)
+            uniq.append(it)
+    for it in uniq:
+        it["sentiment"] = sentiment(it["title"] + ". " + it["summary"])
+    return uniq
+
+
+def fetch_stock_news(symbol: str, name: str) -> list[dict]:
+    """Google News RSS search for one stock (last ~7 days)."""
+    from urllib.parse import quote_plus
+    q = quote_plus(f'"{clean_name(name) or symbol}" share OR stock when:7d')
+    url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+    items = _parse_feed("Google News", url)
+    for it in items:
+        it["sentiment"] = sentiment(it["title"])
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 3. NEWS SENTIMENT
+# ---------------------------------------------------------------------------
+FIN_LEXICON = {
+    "upgrade": 2.2, "upgrades": 2.2, "upgraded": 2.2, "downgrade": -2.4, "downgrades": -2.4,
+    "downgraded": -2.4, "outperform": 1.8, "underperform": -1.8, "overweight": 1.4,
+    "underweight": -1.4, "beat": 1.6, "beats": 1.6, "miss": -1.8, "misses": -1.8,
+    "surge": 2.2, "surges": 2.2, "soar": 2.4, "soars": 2.4, "jump": 1.8, "jumps": 1.8,
+    "rally": 2.0, "rallies": 2.0, "gain": 1.3, "gains": 1.3, "rise": 1.1, "rises": 1.1,
+    "climb": 1.3, "climbs": 1.3, "record": 1.2, "high": 0.6, "highs": 0.8,
+    "plunge": -2.6, "plunges": -2.6, "crash": -3.0, "crashes": -3.0, "slump": -2.2,
+    "slumps": -2.2, "tumble": -2.2, "tumbles": -2.2, "fall": -1.3, "falls": -1.3,
+    "drop": -1.3, "drops": -1.3, "decline": -1.4, "declines": -1.4, "slide": -1.4,
+    "slides": -1.4, "sink": -1.8, "sinks": -1.8, "low": -0.6, "lows": -0.8,
+    "profit": 1.0, "profits": 1.0, "loss": -1.6, "losses": -1.6, "dividend": 1.0,
+    "buyback": 1.8, "bonus": 1.4, "order": 0.8, "orders": 0.8, "bags": 1.6, "wins": 1.5,
+    "contract": 0.8, "approval": 1.4, "approves": 1.2, "expansion": 1.2, "acquire": 0.6,
+    "fraud": -3.6, "scam": -3.6, "probe": -2.2, "raid": -2.6, "raids": -2.6, "penalty": -2.0,
+    "fine": -1.0, "fined": -2.0, "default": -3.0, "defaults": -3.0, "resigns": -1.8,
+    "resignation": -1.8, "ban": -2.2, "bans": -2.2, "warning": -1.8, "lawsuit": -2.0,
+    "sebi": -0.4, "pledge": -1.4, "pledged": -1.4, "selloff": -2.2, "sell-off": -2.2,
+    "bullish": 2.2, "bearish": -2.2, "buy": 1.2, "sell": -1.2, "target": 0.4,
+    "weak": -1.6, "strong": 1.4, "robust": 1.6, "muted": -1.0, "disappoint": -2.0,
+    "disappoints": -2.0, "slowdown": -1.8, "margin": 0.2, "outflow": -1.4, "outflows": -1.4,
+    "inflow": 1.2, "inflows": 1.2, "recovers": 1.4, "rebound": 1.6, "rebounds": 1.6,
+}
+_PHRASES = {
+    "profit rises": 2.0, "profit jumps": 2.4, "profit falls": -2.2, "profit drops": -2.2,
+    "net loss": -2.2, "loss widens": -2.6, "loss narrows": 1.4, "record high": 2.2,
+    "52-week high": 1.8, "52-week low": -1.8, "all-time high": 2.2, "order win": 2.0,
+    "target price raised": 2.2, "target cut": -2.0, "fii selling": -1.6, "fii buying": 1.6,
+    "block deal": 0.3, "rate cut": 1.2, "rate hike": -1.2, "upper circuit": 2.4,
+    "lower circuit": -2.6, "income tax": -0.8, "ed raid": -3.0,
+}
+
+_vader = None
+
+
+def _get_vader():
+    global _vader
+    if _vader is None:
+        try:
+            from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+            _vader = SentimentIntensityAnalyzer()
+            _vader.lexicon.update(FIN_LEXICON)
+        except Exception:
+            _vader = False
+    return _vader
+
+
+def sentiment(text: str) -> float:
+    """Return sentiment in [-1, 1] tuned for market headlines."""
+    if not text:
+        return 0.0
+    low = text.lower()
+    phrase = sum(v for k, v in _PHRASES.items() if k in low)
+    v = _get_vader()
+    if v:
+        base = v.polarity_scores(text)["compound"]
+    else:
+        words = re.findall(r"[a-z\-]+", low)
+        s = sum(FIN_LEXICON.get(w, 0) for w in words)
+        base = s / math.sqrt(s * s + 15) if s else 0.0
+    score = base + 0.25 * np.tanh(phrase / 2)
+    return float(max(-1.0, min(1.0, score)))
+
+
+def clean_name(name: str) -> str:
+    n = _NAME_DROP.sub("", name or "")
+    return re.sub(r"\s+", " ", n).strip(" .,&-")
+
+
+def build_alias_map(universe: pd.DataFrame) -> list[tuple[re.Pattern, str]]:
+    pairs: dict[str, str] = {}
+    for _, r in universe.iterrows():
+        sym, nm = r["symbol"], clean_name(r["name"])
+        if nm and nm.upper() != sym and len(nm) >= 4:
+            pairs[nm] = sym
+        if re.fullmatch(r"[A-Z]{3,}", sym):
+            pairs[sym] = sym
+    syms = set(universe["symbol"])
+    for k, v in NEWS_ALIASES.items():
+        if v in syms:
+            pairs[k] = v
+    out = []
+    for alias, sym in sorted(pairs.items(), key=lambda kv: -len(kv[0])):
+        flags = 0 if alias.isupper() else re.I
+        out.append((re.compile(r"(?<![A-Za-z])" + re.escape(alias) + r"(?![A-Za-z])", flags), sym))
+    return out
+
+
+def tag_news(news: list[dict], alias_map) -> list[dict]:
+    for it in news:
+        text = it["title"] + " " + it.get("summary", "")
+        found = []
+        for pat, sym in alias_map:
+            if sym not in found and pat.search(text):
+                found.append(sym)
+        it["symbols"] = found[:6]
+    return news
+
+
+def news_score_for(symbol: str, news: list[dict], now: datetime | None = None) -> tuple[float, int, list[dict]]:
+    """Recency-weighted average sentiment over the last 7 days."""
+    now = now or datetime.now(timezone.utc)
+    rel = [n for n in news if symbol in n.get("symbols", []) or n.get("_for") == symbol]
+    if not rel:
+        return 0.0, 0, []
+    num = den = 0.0
+    for n in rel:
+        age_h = (now - n["time"]).total_seconds() / 3600 if n.get("time") else 72
+        if age_h > 24 * 7:
+            continue
+        w = math.exp(-age_h / 72)
+        num += w * n["sentiment"]
+        den += w
+    return (num / den if den else 0.0), len(rel), rel
+
+
+# ---------------------------------------------------------------------------
+# 4. TECHNICAL INDICATORS
+# ---------------------------------------------------------------------------
+def rsi(close: pd.Series, n: int = 14) -> pd.Series:
+    d = close.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    rs = up / dn.replace(0, np.nan)
+    return (100 - 100 / (1 + rs)).fillna(50)
+
+
+def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    pc = df["Close"].shift()
+    tr = pd.concat([df["High"] - df["Low"], (df["High"] - pc).abs(), (df["Low"] - pc).abs()], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    up = df["High"].diff()
+    dn = -df["Low"].diff()
+    plus = np.where((up > dn) & (up > 0), up, 0.0)
+    minus = np.where((dn > up) & (dn > 0), dn, 0.0)
+    a = atr(df, n)
+    pdi = 100 * pd.Series(plus, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / a
+    mdi = 100 * pd.Series(minus, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / a
+    dx = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)).fillna(0)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def supertrend(df: pd.DataFrame, n: int = 10, mult: float = 3.0) -> tuple[pd.Series, pd.Series]:
+    """Returns (line, direction) where direction = 1 up / -1 down."""
+    a = atr(df, n).values
+    hl2 = ((df["High"] + df["Low"]) / 2).values
+    close = df["Close"].values
+    ub, lb = hl2 + mult * a, hl2 - mult * a
+    fub, flb = ub.copy(), lb.copy()
+    direction = np.ones(len(df))
+    line = np.full(len(df), np.nan)
+    for i in range(1, len(df)):
+        fub[i] = ub[i] if (ub[i] < fub[i - 1] or close[i - 1] > fub[i - 1]) else fub[i - 1]
+        flb[i] = lb[i] if (lb[i] > flb[i - 1] or close[i - 1] < flb[i - 1]) else flb[i - 1]
+        if direction[i - 1] == 1 and close[i] < flb[i]:
+            direction[i] = -1
+        elif direction[i - 1] == -1 and close[i] > fub[i]:
+            direction[i] = 1
+        else:
+            direction[i] = direction[i - 1]
+        line[i] = flb[i] if direction[i] == 1 else fub[i]
+    return pd.Series(line, index=df.index), pd.Series(direction, index=df.index)
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    c = df["Close"]
+    df["EMA20"] = c.ewm(span=20, adjust=False).mean()
+    df["SMA50"] = c.rolling(50, min_periods=30).mean()
+    df["SMA200"] = c.rolling(200, min_periods=120).mean()
+    df["RSI"] = rsi(c)
+    ema12, ema26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACDsig"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACDhist"] = df["MACD"] - df["MACDsig"]
+    mid, sd = c.rolling(20).mean(), c.rolling(20).std()
+    df["BBup"], df["BBlo"] = mid + 2 * sd, mid - 2 * sd
+    df["ATR"] = atr(df)
+    df["ADX"] = adx(df)
+    df["ST"], df["STdir"] = supertrend(df)
+    df["VolAvg20"] = df["Volume"].rolling(20).mean()
+    df["High20"] = df["High"].rolling(20).max().shift()
+    df["High52"] = df["High"].rolling(250, min_periods=120).max()
+    df["Low52"] = df["Low"].rolling(250, min_periods=120).min()
+    df["Chandelier"] = df["High"].rolling(22).max() - 3 * df["ATR"]
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 5. SCORING
+# ---------------------------------------------------------------------------
+@dataclass
+class Result:
+    symbol: str
+    name: str
+    sector: str
+    price: float
+    chg1d: float
+    chg1m: float
+    tech: float
+    fund: float
+    news: float
+    news_n: int
+    score: float
+    signal: str
+    entry: str
+    entry_low: float
+    entry_high: float
+    stop: float
+    target1: float
+    target2: float
+    rr: float
+    reasons_tech: list = field(default_factory=list)
+    reasons_fund: list = field(default_factory=list)
+    reasons_news: list = field(default_factory=list)
+    rsi: float = 50
+    trend: str = ""
+
+
+def _f(x):
+    try:
+        x = float(x)
+        return None if math.isnan(x) or math.isinf(x) else x
+    except (TypeError, ValueError):
+        return None
+
+
+def score_technical(df: pd.DataFrame, bench: pd.Series | None) -> tuple[float, list[str]]:
+    r = df.iloc[-1]
+    s, why = 50.0, []
+
+    def add(pts, msg):
+        nonlocal s
+        s += pts
+        why.append(f"{'+' if pts >= 0 else ''}{pts:g}  {msg}")
+
+    c = r["Close"]
+    if pd.notna(r["SMA200"]):
+        add(10 if c > r["SMA200"] else -10, f"Price {'above' if c > r['SMA200'] else 'below'} 200-day average (long-term trend)")
+    if pd.notna(r["SMA50"]) and pd.notna(r["SMA200"]):
+        add(5 if r["SMA50"] > r["SMA200"] else -5, "50-DMA " + ("above 200-DMA (golden-cross zone)" if r["SMA50"] > r["SMA200"] else "below 200-DMA (death-cross zone)"))
+    add(5 if c > r["EMA20"] else -5, f"Price {'above' if c > r['EMA20'] else 'below'} 20-day EMA (short-term trend)")
+
+    add(8 if r["STdir"] == 1 else -8, f"Supertrend {'bullish' if r['STdir'] == 1 else 'bearish'} (line ₹{r['ST']:.1f})")
+    if df["STdir"].iloc[-5:].nunique() > 1:
+        add(4 if r["STdir"] == 1 else -4, "Supertrend flipped in the last 5 sessions")
+
+    add(5 if r["MACDhist"] > 0 else -5, f"MACD momentum {'positive' if r['MACDhist'] > 0 else 'negative'}")
+    h = df["MACDhist"].iloc[-4:]
+    if (h.iloc[0] <= 0 < h.iloc[-1]):
+        add(5, "Fresh MACD bullish crossover")
+    elif (h.iloc[0] >= 0 > h.iloc[-1]):
+        add(-5, "Fresh MACD bearish crossover")
+
+    rv = r["RSI"]
+    uptrend = pd.notna(r["SMA200"]) and c > r["SMA200"]
+    if rv > 75:
+        add(-7, f"RSI {rv:.0f}: overbought, risk of pullback")
+    elif 50 <= rv <= 65:
+        add(5, f"RSI {rv:.0f}: healthy bullish momentum")
+    elif 30 <= rv < 42 and uptrend:
+        add(7, f"RSI {rv:.0f}: pullback inside an uptrend (buy-the-dip zone)")
+    elif rv < 30:
+        add(3 if uptrend else -3, f"RSI {rv:.0f}: oversold" + ("" if uptrend else " in a downtrend (falling knife)"))
+
+    if r["ADX"] > 25:
+        add(4 if r["STdir"] == 1 else -4, f"ADX {r['ADX']:.0f}: strong trend")
+
+    if pd.notna(r["VolAvg20"]) and r["VolAvg20"] > 0 and r["Volume"] > 1.5 * r["VolAvg20"]:
+        upday = c >= df["Close"].iloc[-2]
+        add(5 if upday else -5, f"Volume {r['Volume'] / r['VolAvg20']:.1f}x average on a {'rising' if upday else 'falling'} day")
+
+    if pd.notna(r["High20"]) and c > r["High20"]:
+        add(4, "Breakout above 20-day high")
+    if pd.notna(r["High52"]) and c >= 0.95 * r["High52"] and uptrend:
+        add(4, "Within 5% of 52-week high (leadership)")
+    if pd.notna(r["Low52"]) and c <= 1.05 * r["Low52"]:
+        add(-4, "Near 52-week low (weakness)")
+
+    if bench is not None and len(df) > 63:
+        try:
+            b = bench.reindex(df.index).ffill()
+            rs_stock = c / df["Close"].iloc[-63] - 1
+            rs_bench = b.iloc[-1] / b.iloc[-63] - 1
+            diff = (rs_stock - rs_bench) * 100
+            if diff > 5:
+                add(5, f"Outperformed Nifty by {diff:.0f}% over 3 months")
+            elif diff < -5:
+                add(-5, f"Underperformed Nifty by {-diff:.0f}% over 3 months")
+        except Exception:
+            pass
+    return max(0.0, min(100.0, s)), why
+
+
+def score_fundamental(f: dict, sector_pe: dict) -> tuple[float, list[str]]:
+    if not f:
+        return 50.0, ["Fundamental data not available (neutral 50)"]
+    s, why = 50.0, []
+
+    def add(pts, msg):
+        nonlocal s
+        s += pts
+        why.append(f"{'+' if pts >= 0 else ''}{pts:g}  {msg}")
+
+    fin = (f.get("sector") or "") == "Financial Services"
+    roe, de = _f(f.get("returnOnEquity")), _f(f.get("debtToEquity"))
+    rg, eg, pm = _f(f.get("revenueGrowth")), _f(f.get("earningsGrowth")), _f(f.get("profitMargins"))
+    pe, eps = _f(f.get("trailingPE")), _f(f.get("trailingEps"))
+    tgt, px = _f(f.get("targetMeanPrice")), _f(f.get("currentPrice"))
+
+    if roe is not None:
+        if roe > 0.20: add(10, f"ROE {roe:.0%}: excellent")
+        elif roe > 0.15: add(5, f"ROE {roe:.0%}: good")
+        elif roe < 0.08: add(-8, f"ROE {roe:.0%}: weak")
+    if de is not None and not fin:
+        if de < 50: add(6, f"Debt/Equity {de / 100:.2f}: low debt")
+        elif de > 150: add(-8, f"Debt/Equity {de / 100:.2f}: high debt")
+    if rg is not None:
+        if rg > 0.15: add(8, f"Revenue growth {rg:.0%}")
+        elif rg > 0.08: add(4, f"Revenue growth {rg:.0%}")
+        elif rg < 0: add(-8, f"Revenue shrinking {rg:.0%}")
+    if eg is not None:
+        if eg > 0.20: add(8, f"Earnings growth {eg:.0%}")
+        elif eg > 0.10: add(4, f"Earnings growth {eg:.0%}")
+        elif eg < 0: add(-8, f"Earnings falling {eg:.0%}")
+    if pm is not None and not fin:
+        if pm > 0.15: add(4, f"Profit margin {pm:.0%}")
+        elif pm < 0.03: add(-4, f"Thin profit margin {pm:.0%}")
+    if eps is not None and eps < 0:
+        add(-8, "Loss-making (negative EPS)")
+    elif pe is not None and pe > 0:
+        med = sector_pe.get(f.get("sector"))
+        if med:
+            ratio = pe / med
+            if ratio < 0.8: add(6, f"P/E {pe:.0f} cheaper than sector median {med:.0f}")
+            elif ratio > 1.5: add(-6, f"P/E {pe:.0f} expensive vs sector median {med:.0f}")
+        if eg and eg > 0:
+            peg = pe / (eg * 100)
+            if peg < 1: add(5, f"PEG {peg:.2f}: growth at a reasonable price")
+            elif peg > 3: add(-4, f"PEG {peg:.1f}: growth looks expensive")
+    if tgt and px:
+        up = tgt / px - 1
+        if up > 0.15: add(4, f"Analyst mean target ₹{tgt:.0f} ({up:+.0%})")
+        elif up < 0: add(-4, f"Price above analyst mean target ₹{tgt:.0f} ({up:+.0%})")
+    if not why:
+        why.append("Limited fundamental data (neutral)")
+    return max(0.0, min(100.0, s)), why
+
+
+def trade_plan(df: pd.DataFrame) -> dict:
+    r = df.iloc[-1]
+    c, a, ema = float(r["Close"]), float(r["ATR"]), float(r["EMA20"])
+    if c > ema + 1.0 * a:
+        lo, hi = ema, ema + 0.5 * a
+        note = f"Extended - wait for pullback to ₹{lo:.1f}-{hi:.1f} (20-EMA zone)"
+        entry = (lo + hi) / 2
+    else:
+        lo, hi = c - 0.5 * a, c
+        note = f"Buy zone ₹{lo:.1f}-{hi:.1f}"
+        entry = c
+    stop = entry - 2.0 * a
+    if r["STdir"] == 1 and pd.notna(r["ST"]) and entry - 3 * a < r["ST"] < entry - a:
+        stop = float(r["ST"])  # supertrend line is a natural stop
+    risk = max(entry - stop, 0.01)
+    return {"entry": note, "entry_low": lo, "entry_high": hi, "stop": stop,
+            "target1": entry + 2 * risk, "target2": entry + 3 * risk, "rr": 2.0,
+            "entry_price": entry}
+
+
+def decide(score, tech, df) -> str:
+    r = df.iloc[-1]
+    up = r["STdir"] == 1
+    above200 = pd.notna(r["SMA200"]) and r["Close"] > r["SMA200"]
+    if score >= 70 and tech >= 65 and up and above200:
+        return "STRONG BUY"
+    if score >= 60 and tech >= 55 and up:
+        return "BUY"
+    if score < 40 or (not up and pd.notna(r["SMA50"]) and r["Close"] < r["SMA50"] and tech < 45):
+        return "SELL / EXIT"
+    return "HOLD / WATCH"
+
+
+def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None) -> dict:
+    reg = {"label": "Unknown", "penalty": 0.0, "notes": []}
+    if nifty is not None and len(nifty) > 200:
+        c = nifty["Close"]
+        s200, s50 = c.rolling(200).mean().iloc[-1], c.rolling(50).mean().iloc[-1]
+        last = c.iloc[-1]
+        reg["nifty"] = float(last)
+        reg["nifty_chg"] = float(last / c.iloc[-2] - 1)
+        if last > s200 and s50 > s200:
+            reg["label"] = "Bullish"
+        elif last < s200 and s50 < s200:
+            reg["label"], reg["penalty"] = "Bearish", 6.0
+            reg["notes"].append("Nifty below its 200-DMA: be selective, smaller positions")
+        else:
+            reg["label"], reg["penalty"] = "Sideways", 2.0
+    if vix is not None and len(vix):
+        v = float(vix["Close"].iloc[-1])
+        reg["vix"] = v
+        if v > 20:
+            reg["penalty"] += 3
+            reg["notes"].append(f"India VIX {v:.1f}: high volatility, use wider stops / smaller size")
+    return reg
+
+
+def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
+            nifty: pd.DataFrame | None = None, regime: dict | None = None,
+            weights=(0.5, 0.3, 0.2)) -> tuple[list[Result], dict]:
+    regime = regime or {"penalty": 0.0}
+    bench = nifty["Close"] if nifty is not None else None
+    meta = universe.set_index("symbol").to_dict("index")
+    # sector P/E medians
+    pe_by_sector: dict[str, list] = {}
+    for s, f in funds.items():
+        pe = _f(f.get("trailingPE"))
+        if pe and 0 < pe < 300 and f.get("sector"):
+            pe_by_sector.setdefault(f["sector"], []).append(pe)
+    sector_pe = {k: float(np.median(v)) for k, v in pe_by_sector.items() if len(v) >= 3}
+
+    wt, wf, wn = weights
+    results, ind = [], {}
+    for sym, raw in prices.items():
+        try:
+            df = add_indicators(raw)
+            ind[sym] = df
+            f = funds.get(sym, {})
+            t_s, t_why = score_technical(df, bench)
+            f_s, f_why = score_fundamental(f, sector_pe)
+            n_raw, n_cnt, n_items = news_score_for(sym, news)
+            n_s = 50 + 50 * n_raw
+            n_why = [f"{n_cnt} headline(s), avg sentiment {n_raw:+.2f}"] if n_cnt else ["No recent stock-specific news (neutral)"]
+            w_n = wn if n_cnt else wn * 0.3
+            score = (wt * t_s + wf * f_s + w_n * n_s) / (wt + wf + w_n) - regime.get("penalty", 0)
+            if n_raw < -0.35 and n_cnt >= 2:
+                score -= 5
+                n_why.append("-5  Strongly negative news flow")
+            plan = trade_plan(df)
+            sig = decide(score, t_s, df)
+            c = df["Close"]
+            m = meta.get(sym, {})
+            name = m.get("name") if m.get("name") and m.get("name") != sym else (f.get("shortName") or sym)
+            sector = m.get("sector") if m.get("sector") not in (None, "Unknown") else (f.get("sector") or "Unknown")
+            results.append(Result(
+                symbol=sym, name=name, sector=sector, price=float(c.iloc[-1]),
+                chg1d=float(c.iloc[-1] / c.iloc[-2] - 1), chg1m=float(c.iloc[-1] / c.iloc[-22] - 1) if len(c) > 22 else 0.0,
+                tech=round(t_s, 1), fund=round(f_s, 1), news=round(n_s, 1), news_n=n_cnt,
+                score=round(score, 1), signal=sig, entry=plan["entry"], entry_low=plan["entry_low"],
+                entry_high=plan["entry_high"], stop=plan["stop"], target1=plan["target1"],
+                target2=plan["target2"], rr=plan["rr"], reasons_tech=t_why, reasons_fund=f_why,
+                reasons_news=n_why, rsi=float(df["RSI"].iloc[-1]),
+                trend="Up" if df["STdir"].iloc[-1] == 1 else "Down"))
+        except Exception:
+            continue
+    results.sort(key=lambda r: r.score, reverse=True)
+    return results, ind
+
+
+def results_frame(results: list[Result]) -> pd.DataFrame:
+    rows = [{
+        "Symbol": r.symbol, "Company": r.name, "Sector": r.sector, "Signal": r.signal,
+        "Score": r.score, "Tech": r.tech, "Fund": r.fund, "News": r.news, "Price": r.price,
+        "1D %": r.chg1d * 100, "1M %": r.chg1m * 100, "RSI": r.rsi, "Trend": r.trend,
+        "Entry": r.entry, "Stop": r.stop, "Target 1": r.target1, "Target 2": r.target2,
+    } for r in results]
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# 6. EXIT MONITOR FOR HOLDINGS
+# ---------------------------------------------------------------------------
+def exit_check(sym: str, buy: float, qty: float, df: pd.DataFrame, res: Result | None,
+               max_loss: float = 0.08, target_gain: float = 0.20) -> dict:
+    r = df.iloc[-1]
+    c = float(r["Close"])
+    pnl = c / buy - 1
+    alerts, action = [], "HOLD"
+    trail = max(float(r["Chandelier"]), float(r["ST"]) if r["STdir"] == 1 else 0)
+
+    def flag(level, msg):
+        nonlocal action
+        alerts.append(msg)
+        order = {"HOLD": 0, "REVIEW": 1, "BOOK PARTIAL PROFIT": 2, "EXIT": 3}
+        if order[level] > order[action]:
+            action = level
+
+    if pnl <= -max_loss:
+        flag("EXIT", f"Loss {pnl:.1%} hit your max-loss limit of {max_loss:.0%}")
+    if c < r["Chandelier"]:
+        flag("EXIT", f"Closed below trailing stop ₹{r['Chandelier']:.1f} (22-day high - 3xATR)")
+    if r["STdir"] == -1 and df["STdir"].iloc[-3:].min() == -1 and df["STdir"].iloc[-6] == 1:
+        flag("EXIT", "Supertrend turned bearish recently")
+    elif r["STdir"] == -1:
+        flag("REVIEW", "Supertrend is bearish")
+    if pd.notna(r["SMA50"]) and c < r["SMA50"] and r["MACDhist"] < 0:
+        flag("REVIEW", "Below 50-DMA with negative MACD: momentum fading")
+    if r["RSI"] > 78 and pnl > 0.10:
+        flag("BOOK PARTIAL PROFIT", f"RSI {r['RSI']:.0f} overbought with {pnl:.0%} gain")
+    if pnl >= target_gain:
+        flag("BOOK PARTIAL PROFIT", f"Gain {pnl:.0%} reached your {target_gain:.0%} target")
+    if res is not None and res.news_n >= 2 and res.news < 32:
+        flag("REVIEW", "Negative news flow on this stock")
+    if res is not None and res.signal == "SELL / EXIT":
+        flag("EXIT" if pnl < 0 else "REVIEW", f"Model signal is SELL (score {res.score:.0f})")
+    if not alerts:
+        alerts.append(f"Trend intact. Trail stop at ₹{trail:.1f}")
+    return {"Symbol": sym, "Buy": buy, "Qty": qty, "LTP": c, "P&L %": pnl * 100,
+            "P&L ₹": (c - buy) * qty, "Trail stop": trail, "Action": action,
+            "Why": " · ".join(alerts)}
+
+
+# ---------------------------------------------------------------------------
+# 7. DEMO DATA (offline testing)
+# ---------------------------------------------------------------------------
+def make_demo(n: int = 200, days: int = 500, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    syms = list(dict.fromkeys(FALLBACK_SYMBOLS))[:n]
+    sectors = ["Financial Services", "Information Technology", "Healthcare", "Capital Goods",
+               "Automobile and Auto Components", "Fast Moving Consumer Goods", "Metals & Mining",
+               "Oil Gas & Consumable Fuels", "Power", "Construction Materials"]
+    idx = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=days)
+    prices, funds = {}, {}
+    mkt = np.cumsum(rng.normal(0.0004, 0.009, days))
+    for i, s in enumerate(syms):
+        drift = rng.normal(0.0004, 0.0009)
+        beta = rng.uniform(0.6, 1.4)
+        ret = beta * np.diff(np.r_[0, mkt]) + rng.normal(drift, 0.015, days)
+        close = rng.uniform(80, 4000) * np.exp(np.cumsum(ret))
+        hi = close * (1 + np.abs(rng.normal(0, 0.008, days)))
+        lo = close * (1 - np.abs(rng.normal(0, 0.008, days)))
+        op = (hi + lo) / 2
+        vol = rng.lognormal(13, 0.5, days)
+        prices[s] = pd.DataFrame({"Open": op, "High": hi, "Low": lo, "Close": close, "Volume": vol}, index=idx)
+        sec = sectors[i % len(sectors)]
+        funds[s] = {"shortName": s.title(), "sector": sec, "trailingPE": float(rng.uniform(8, 70)),
+                    "returnOnEquity": float(rng.normal(0.15, 0.08)), "debtToEquity": float(rng.uniform(0, 200)),
+                    "revenueGrowth": float(rng.normal(0.10, 0.12)), "earningsGrowth": float(rng.normal(0.12, 0.2)),
+                    "profitMargins": float(rng.uniform(0.01, 0.3)), "trailingEps": 10.0,
+                    "currentPrice": float(close[-1]), "targetMeanPrice": float(close[-1] * rng.uniform(0.85, 1.3))}
+    uni = pd.DataFrame({"symbol": syms, "name": [s.title() for s in syms],
+                        "sector": [sectors[i % len(sectors)] for i in range(len(syms))]})
+    nifty = pd.DataFrame({"Close": 24000 * np.exp(mkt)}, index=idx)
+    now = datetime.now(timezone.utc)
+    heads = [("{s} bags large order, shares surge", 1), ("{s} Q2 profit jumps 30%, beats estimates", 1),
+             ("{s} shares plunge after weak guidance", -1), ("Brokerage downgrades {s}, cuts target", -1),
+             ("{s} announces buyback at premium", 1), ("SEBI probe into {s} disclosures", -1)]
+    news = []
+    for k in range(60):
+        s = syms[int(rng.integers(0, len(syms)))]
+        h, _ = heads[int(rng.integers(0, len(heads)))]
+        t = h.format(s=s.title())
+        news.append({"source": "Demo feed", "title": t, "summary": "", "link": "",
+                     "time": now - timedelta(hours=float(rng.uniform(1, 150))), "sentiment": sentiment(t),
+                     "symbols": [s]})
+    return uni, prices, funds, news, nifty
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="NSE stock signal scan")
+    ap.add_argument("--index", default="Nifty 200", choices=list(INDEX_CSV))
+    ap.add_argument("--demo", action="store_true", help="offline synthetic data")
+    ap.add_argument("--out", default="signals.csv")
+    a = ap.parse_args()
+    t0 = time.time()
+    if a.demo:
+        uni, prices, funds, news, nifty = make_demo()
+        reg = market_regime(None, None)
+    else:
+        uni, note = load_universe(a.index)
+        print(note)
+        prices = fetch_prices(uni["symbol"].tolist())
+        print(f"Prices: {len(prices)} stocks")
+        funds = fetch_fundamentals(list(prices))
+        news = tag_news(fetch_market_news(), build_alias_map(uni))
+        print(f"News: {len(news)} headlines")
+        nifty, vix = fetch_index("^NSEI"), fetch_index("^INDIAVIX")
+        reg = market_regime(nifty, vix)
+    res, _ = analyse(uni, prices, funds, news, nifty, reg)
+    df = results_frame(res)
+    df.to_csv(a.out, index=False)
+    pd.set_option("display.width", 200)
+    print(f"Market regime: {reg['label']}  ({time.time() - t0:.0f}s)")
+    print(df[["Symbol", "Signal", "Score", "Tech", "Fund", "News", "Price", "Stop", "Target 1"]].head(15).round(1).to_string(index=False))
+    print("\nSignals:", df["Signal"].value_counts().to_dict())

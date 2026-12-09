@@ -1,0 +1,394 @@
+"""
+NSE Stock Signal App - Streamlit UI
+Run:  streamlit run app.py
+"""
+import os
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+
+import engine as E
+
+st.set_page_config(page_title="NSE Signal Desk", page_icon="📈", layout="wide")
+HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "holdings.csv")
+
+st.markdown("""
+<style>
+.block-container{padding-top:1.2rem;max-width:1400px}
+.sig{display:inline-block;padding:2px 10px;border-radius:12px;font-weight:600;font-size:0.85rem;color:#fff}
+.SB{background:#0a7d3b}.B{background:#2e9e5b}.H{background:#8a8a8a}.S{background:#c0392b}
+.card{border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px 14px;margin-bottom:10px}
+.small{font-size:.85rem;opacity:.8}
+</style>""", unsafe_allow_html=True)
+
+SIG_CLASS = {"STRONG BUY": "SB", "BUY": "B", "HOLD / WATCH": "H", "SELL / EXIT": "S"}
+
+
+def badge(sig):
+    return f"<span class='sig {SIG_CLASS.get(sig, 'H')}'>{sig}</span>"
+
+
+# ---------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.header("⚙️ Settings")
+    index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
+                              help="Official NSE index lists, downloaded live")
+    demo = st.toggle("Demo mode (offline sample data)", value=False)
+    st.subheader("Score weights")
+    wt = st.slider("Technical", 0.0, 1.0, 0.5, 0.05)
+    wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05)
+    wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
+    st.subheader("Risk settings")
+    capital = st.number_input("Trading capital (₹)", 10000, 100_000_000, 500_000, 10000)
+    risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
+    max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
+    target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
+    if st.button("🔄 Refresh all data", width="stretch"):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("Prices: Yahoo Finance (≈15 min delay). News: ET, Moneycontrol, Mint, "
+               "Business Standard, NDTV Profit, Google News.")
+
+
+# ---------------------------------------------------------------- data (cached)
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def c_universe(name):
+    return E.load_universe(name)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def c_prices(symbols):
+    return E.fetch_prices(list(symbols))
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def c_funds(symbols):
+    return E.fetch_fundamentals(list(symbols))
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def c_news(symbols, names):
+    uni = pd.DataFrame({"symbol": symbols, "name": names, "sector": ""})
+    return E.tag_news(E.fetch_market_news(), E.build_alias_map(uni))
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def c_index():
+    return E.fetch_index("^NSEI"), E.fetch_index("^INDIAVIX"), E.fetch_index("^NSEBANK")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def c_stock_news(sym, name):
+    return E.fetch_stock_news(sym, name)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def c_demo():
+    return E.make_demo()
+
+
+def load_all():
+    if demo:
+        uni, prices, funds, news, nifty = c_demo()
+        return uni, "Demo data - synthetic prices and headlines, not real", prices, funds, news, nifty, None, None
+    with st.status("Loading market data…", expanded=True) as stt:
+        uni, note = c_universe(index_name)
+        st.write(f"📋 {note}")
+        syms = tuple(uni["symbol"])
+        st.write(f"💹 Downloading 2 years of daily prices for {len(syms)} stocks…")
+        prices = c_prices(syms)
+        if len(prices) < 10:
+            stt.update(label="Could not download prices", state="error")
+            return None
+        st.write(f"🏦 Fundamentals for {len(prices)} stocks (cached 24h; first run takes ~1-2 min)…")
+        funds = c_funds(tuple(sorted(prices)))
+        st.write("📰 Reading market news feeds…")
+        news = c_news(syms, tuple(uni["name"]))
+        nifty, vix, bank = c_index()
+        stt.update(label=f"Loaded {len(prices)} stocks · {len(news)} headlines", state="complete", expanded=False)
+    return uni, note, prices, funds, news, nifty, vix, bank
+
+
+loaded = load_all()
+if loaded is None:
+    st.error("Price download failed (internet / Yahoo Finance blocked?). Switch on **Demo mode** in the sidebar to try the app.")
+    st.stop()
+uni, note, prices, funds, news, nifty, vix, bank = loaded
+regime = E.market_regime(nifty, vix)
+results, ind = E.analyse(uni, prices, funds, news, nifty, regime, (wt, wf, wn))
+by_sym = {r.symbol: r for r in results}
+df = E.results_frame(results)
+risk_amt = capital * risk_pct / 100
+
+
+def qty_for(r):
+    entry = (r.entry_low + r.entry_high) / 2
+    per = max(entry - r.stop, 0.01)
+    q = int(risk_amt // per)
+    return min(q, int(capital * 0.2 // entry))  # cap any one stock at 20% of capital
+
+
+# ---------------------------------------------------------------- header
+st.title("📈 NSE Signal Desk")
+st.caption(f"{note} · updated {datetime.now(E.IST).strftime('%d %b %Y, %I:%M %p IST')} · "
+           "Educational tool, not investment advice.")
+if demo:
+    st.warning("Demo mode: all prices, fundamentals and headlines are synthetic sample data.")
+
+above200 = np.mean([d["Close"].iloc[-1] > d["SMA200"].iloc[-1] for d in ind.values() if pd.notna(d["SMA200"].iloc[-1])]) if ind else 0
+counts = df["Signal"].value_counts()
+mood = np.mean([n["sentiment"] for n in news[:80]]) if news else 0
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Nifty 50", f"{regime.get('nifty', 0):,.0f}" if "nifty" in regime else "—",
+          f"{regime.get('nifty_chg', 0):+.2%}" if "nifty_chg" in regime else None)
+c2.metric("India VIX", f"{regime['vix']:.2f}" if "vix" in regime else "—")
+c3.metric("Market regime", regime["label"])
+c4.metric("Breadth (>200 DMA)", f"{above200:.0%}")
+c5.metric("News mood", f"{mood:+.2f}", "positive" if mood > 0.05 else ("negative" if mood < -0.05 else "neutral"),
+          delta_color="normal" if mood > 0.05 else ("inverse" if mood < -0.05 else "off"))
+c6.metric("Buy / Sell ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY', 0)} / {counts.get('SELL / EXIT', 0)}")
+for n_ in regime.get("notes", []):
+    st.info(n_)
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)", "ℹ️ How it works"])
+
+# ---------------------------------------------------------------- tab 1: signals
+with tab1:
+    buys = [r for r in results if r.signal in ("STRONG BUY", "BUY")][:6]
+    st.subheader("Top buy ideas now")
+    if not buys:
+        st.write("No stock passes the buy rules right now. Staying in cash is also a position.")
+    cols = st.columns(3)
+    for i, r in enumerate(buys):
+        q = qty_for(r)
+        with cols[i % 3]:
+            st.markdown(f"""<div class='card'><b>{r.symbol}</b> <span class='small'>{r.name[:28]}</span><br>
+{badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
+<span class='small'>LTP</span> ₹{r.price:,.1f} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
+🟢 {r.entry}<br>🔴 Stop-loss ₹{r.stop:,.1f} &nbsp; 🎯 ₹{r.target1:,.1f} / ₹{r.target2:,.1f}<br>
+<span class='small'>Suggested qty: {q} (risk ₹{risk_amt:,.0f})</span></div>""", unsafe_allow_html=True)
+
+    sells = [r for r in results if r.signal == "SELL / EXIT"]
+    with st.expander(f"Weakest stocks - avoid / exit ({len(sells)})"):
+        st.dataframe(df[df["Signal"] == "SELL / EXIT"].sort_values("Score")[["Symbol", "Company", "Score", "Tech", "Fund", "News", "Price", "RSI", "Trend"]].head(25),
+                     hide_index=True, width="stretch")
+
+    st.subheader("Full screener")
+    f1, f2, f3 = st.columns([2, 2, 1])
+    sig_f = f1.multiselect("Signal", ["STRONG BUY", "BUY", "HOLD / WATCH", "SELL / EXIT"], default=["STRONG BUY", "BUY"])
+    sec_f = f2.multiselect("Sector", sorted(df["Sector"].dropna().unique()))
+    min_s = f3.number_input("Min score", 0, 100, 0)
+    view = df[df["Signal"].isin(sig_f or df["Signal"].unique()) & (df["Score"] >= min_s)]
+    if sec_f:
+        view = view[view["Sector"].isin(sec_f)]
+    st.dataframe(view, hide_index=True, width="stretch", height=520, column_config={
+        "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
+        "Tech": st.column_config.NumberColumn(format="%.0f"), "Fund": st.column_config.NumberColumn(format="%.0f"),
+        "News": st.column_config.NumberColumn(format="%.0f"), "Price": st.column_config.NumberColumn(format="₹%.2f"),
+        "1D %": st.column_config.NumberColumn(format="%+.2f"), "1M %": st.column_config.NumberColumn(format="%+.1f"),
+        "RSI": st.column_config.NumberColumn(format="%.0f"), "Stop": st.column_config.NumberColumn(format="₹%.1f"),
+        "Target 1": st.column_config.NumberColumn(format="₹%.1f"), "Target 2": st.column_config.NumberColumn(format="₹%.1f"),
+    })
+    st.download_button("⬇️ Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
+
+# ---------------------------------------------------------------- tab 2: stock
+with tab2:
+    opts = [r.symbol for r in results]
+    pick = st.selectbox("Choose a stock", opts, format_func=lambda s: f"{s} - {by_sym[s].name} ({by_sym[s].signal})")
+    r, d = by_sym[pick], ind[pick].iloc[-250:]
+    st.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
+    m = st.columns(6)
+    m[0].metric("Price", f"₹{r.price:,.2f}", f"{r.chg1d:+.2%}")
+    m[1].metric("Overall score", f"{r.score:.0f}/100")
+    m[2].metric("Technical", f"{r.tech:.0f}")
+    m[3].metric("Fundamental", f"{r.fund:.0f}")
+    m[4].metric("News", f"{r.news:.0f}", f"{r.news_n} headlines", delta_color="off")
+    m[5].metric("Trend", r.trend)
+
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.6, 0.2, 0.2], vertical_spacing=0.03)
+    fig.add_trace(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name="Price"), 1, 1)
+    for col, colr in (("EMA20", "#f39c12"), ("SMA50", "#2980b9"), ("SMA200", "#8e44ad")):
+        fig.add_trace(go.Scatter(x=d.index, y=d[col], name=col, line=dict(width=1.3, color=colr)), 1, 1)
+    st_up = d["ST"].where(d["STdir"] == 1)
+    st_dn = d["ST"].where(d["STdir"] == -1)
+    fig.add_trace(go.Scatter(x=d.index, y=st_up, name="Supertrend ↑", line=dict(color="#27ae60", width=1.5, dash="dot")), 1, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=st_dn, name="Supertrend ↓", line=dict(color="#c0392b", width=1.5, dash="dot")), 1, 1)
+    for y, nm, colr in ((r.stop, "Stop", "#c0392b"), (r.target1, "T1", "#27ae60"), (r.target2, "T2", "#1e8449")):
+        fig.add_hline(y=y, line=dict(color=colr, width=1, dash="dash"), annotation_text=f"{nm} ₹{y:,.1f}", row=1, col=1)
+    fig.add_trace(go.Scatter(x=d.index, y=d["RSI"], name="RSI", line=dict(color="#7f8c8d")), 2, 1)
+    fig.add_hline(y=70, line=dict(color="red", width=0.8, dash="dot"), row=2, col=1)
+    fig.add_hline(y=30, line=dict(color="green", width=0.8, dash="dot"), row=2, col=1)
+    fig.add_trace(go.Bar(x=d.index, y=d["MACDhist"], name="MACD hist",
+                         marker_color=np.where(d["MACDhist"] >= 0, "#27ae60", "#c0392b")), 3, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d["MACD"], name="MACD", line=dict(color="#2c3e50", width=1)), 3, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d["MACDsig"], name="Signal", line=dict(color="#e67e22", width=1)), 3, 1)
+    fig.update_layout(height=680, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
+                      legend=dict(orientation="h", y=1.02, x=0))
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    st.plotly_chart(fig, width="stretch")
+
+    p1, p2 = st.columns([1, 2])
+    with p1:
+        q = qty_for(r)
+        st.markdown("#### Trade plan")
+        st.markdown(f"""
+- **Entry:** {r.entry}
+- **Stop-loss:** ₹{r.stop:,.1f} ({(r.stop / r.price - 1):+.1%})
+- **Target 1 (2R):** ₹{r.target1:,.1f} ({(r.target1 / r.price - 1):+.1%})
+- **Target 2 (3R):** ₹{r.target2:,.1f} ({(r.target2 / r.price - 1):+.1%})
+- **Position size:** {q} shares ≈ ₹{q * r.price:,.0f} (risking ₹{risk_amt:,.0f})
+- **Exit rule:** book half at T1, move stop to entry, trail the rest with Supertrend.
+""")
+        if r.signal == "SELL / EXIT":
+            st.error("Model says avoid / exit: trend and score are weak. The plan above is for reference only.")
+    with p2:
+        a, b, c = st.columns(3)
+        a.markdown("**Technical**\n\n" + "\n".join(f"- {x}" for x in r.reasons_tech))
+        b.markdown("**Fundamental**\n\n" + "\n".join(f"- {x}" for x in r.reasons_fund))
+        c.markdown("**News**\n\n" + "\n".join(f"- {x}" for x in r.reasons_news))
+        f = funds.get(pick, {})
+        if f:
+            st.caption(" · ".join(x for x in [
+                f"Mkt cap ₹{f['marketCap'] / 1e7:,.0f} Cr" if f.get("marketCap") else "",
+                f"P/E {f['trailingPE']:.1f}" if f.get("trailingPE") else "",
+                f"P/B {f['priceToBook']:.1f}" if f.get("priceToBook") else "",
+                f"ROE {f['returnOnEquity']:.0%}" if f.get("returnOnEquity") is not None else "",
+                f"Div yield {f['dividendYield']:.2f}%" if f.get("dividendYield") else "",
+                f"Analysts: {f['recommendationKey']}" if f.get("recommendationKey") else ""] if x))
+
+    st.markdown("#### Latest news on this stock")
+    sn = [] if demo else c_stock_news(pick, r.name)
+    mn = [n for n in news if pick in n.get("symbols", [])]
+    allnews = sorted(mn + sn, key=lambda x: x["time"] or datetime(1970, 1, 1, tzinfo=E.timezone.utc), reverse=True)[:15]
+    if not allnews:
+        st.write("No recent headlines found.")
+    for n in allnews:
+        s = n["sentiment"]
+        dot = "🟢" if s > 0.15 else ("🔴" if s < -0.15 else "⚪")
+        t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
+        link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
+        st.markdown(f"{dot} {link}  \n<span class='small'>{n['source']} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
+
+# ---------------------------------------------------------------- tab 3: news
+with tab3:
+    st.subheader("Market news with sentiment")
+    q = st.text_input("Filter headlines", placeholder="e.g. RBI, IT, Reliance, FII")
+    only_tagged = st.checkbox("Only headlines that mention a stock in the universe")
+    shown = 0
+    for n in news:
+        if q and q.lower() not in (n["title"] + n.get("summary", "")).lower():
+            continue
+        if only_tagged and not n.get("symbols"):
+            continue
+        s = n["sentiment"]
+        dot = "🟢" if s > 0.15 else ("🔴" if s < -0.15 else "⚪")
+        t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
+        tags = " ".join(f"`{x}`" for x in n.get("symbols", []))
+        link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
+        st.markdown(f"{dot} {link} {tags}  \n<span class='small'>{n['source']} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
+        shown += 1
+        if shown >= 120:
+            break
+    if not shown:
+        st.write("No headlines match.")
+
+# ---------------------------------------------------------------- tab 4: portfolio
+with tab4:
+    st.subheader("Your holdings - when to exit")
+    st.caption("Enter what you own. The app checks stop-loss, trailing stop, trend change, overbought levels, "
+               "your profit target and negative news every time data refreshes.")
+    if "hold" not in st.session_state:
+        try:
+            st.session_state.hold = pd.read_csv(HOLD_FILE)
+        except Exception:
+            st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
+    up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty)", type="csv")
+    if up is not None:
+        try:
+            st.session_state.hold = pd.read_csv(up)[["Symbol", "Buy price", "Qty"]]
+        except Exception:
+            st.error("CSV needs columns: Symbol, Buy price, Qty")
+    edited = st.data_editor(st.session_state.hold, num_rows="dynamic", width="stretch", key="hold_editor",
+                            column_config={"Symbol": st.column_config.TextColumn(help="NSE symbol, e.g. TCS"),
+                                           "Buy price": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0),
+                                           "Qty": st.column_config.NumberColumn(min_value=0, step=1)})
+    b1, b2 = st.columns(2)
+    if b1.button("💾 Save holdings"):
+        st.session_state.hold = edited
+        try:
+            edited.to_csv(HOLD_FILE, index=False)
+            st.success("Saved")
+        except Exception:
+            st.info("Saved for this session (download a copy to keep it)")
+    b2.download_button("⬇️ Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
+
+    rows, missing = [], []
+    extra = [str(s).strip().upper() for s in edited["Symbol"].dropna() if str(s).strip().upper() not in ind]
+    if extra and not demo:
+        for s, raw in E.fetch_prices(extra).items():
+            ind[s] = E.add_indicators(raw)
+    for _, h in edited.dropna(subset=["Symbol"]).iterrows():
+        s = str(h["Symbol"]).strip().upper()
+        try:
+            buy, qn = float(h["Buy price"]), float(h["Qty"])
+        except (TypeError, ValueError):
+            continue
+        if s not in ind or buy <= 0:
+            missing.append(s)
+            continue
+        rows.append(E.exit_check(s, buy, qn, ind[s], by_sym.get(s), max_loss, target_gain))
+    if missing:
+        st.warning("No data for: " + ", ".join(missing))
+    if rows:
+        out = pd.DataFrame(rows)
+        tot_inv = (out["Buy"] * out["Qty"]).sum()
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Invested", f"₹{tot_inv:,.0f}")
+        k2.metric("Current P&L", f"₹{out['P&L ₹'].sum():,.0f}", f"{out['P&L ₹'].sum() / tot_inv:+.2%}" if tot_inv else None)
+        k3.metric("Exit alerts", int((out["Action"] == "EXIT").sum()))
+
+        def color(v):
+            return {"EXIT": "background-color:#c0392b;color:white", "BOOK PARTIAL PROFIT": "background-color:#f39c12;color:black",
+                    "REVIEW": "background-color:#f7dc6f;color:black", "HOLD": "background-color:#27ae60;color:white"}.get(v, "")
+        st.dataframe(out.style.map(color, subset=["Action"]).format(
+            {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}"}),
+            hide_index=True, width="stretch")
+
+# ---------------------------------------------------------------- tab 5: method
+with tab5:
+    st.markdown(f"""
+### How the signals are made
+**Overall score = {wt:.2f}×Technical + {wf:.2f}×Fundamental + {wn:.2f}×News** (normalised to 0-100), minus a penalty when the market is weak
+(Nifty below its 200-DMA or India VIX above 20). Stocks with no recent news get a smaller news weight.
+
+**Technical (0-100)** - trend (price vs 20-EMA, 50-DMA, 200-DMA), Supertrend (10,3), MACD momentum and crossovers, RSI zones
+(rewards pullbacks inside uptrends, penalises overbought >75), ADX trend strength, volume spikes, 20-day breakouts,
+52-week high/low and 3-month relative strength vs Nifty.
+
+**Fundamental (0-100)** - ROE, debt/equity (not for financials), revenue and earnings growth, profit margin,
+P/E vs the sector median, PEG, losses, and analyst consensus target.
+
+**News (0-100)** - headlines from ET, Moneycontrol, Mint, Business Standard, NDTV Profit and Google News are matched to stocks
+and scored with a finance-tuned sentiment model (e.g. *upgrade, order win, profit jumps* vs *downgrade, probe, plunge*). Newer news counts more.
+
+| Signal | Rule |
+|---|---|
+| STRONG BUY | score ≥ 70, technical ≥ 65, Supertrend up, above 200-DMA |
+| BUY | score ≥ 60, technical ≥ 55, Supertrend up |
+| SELL / EXIT | score < 40, or Supertrend down + below 50-DMA + weak technicals |
+| HOLD / WATCH | everything else |
+
+**Entry / exit plan** - buy zone near price (or wait for a pullback to the 20-EMA if the stock is stretched more than 1 ATR above it).
+Stop-loss = 2×ATR below entry or the Supertrend line. Targets at 2× and 3× the risk. Position size = (capital × risk %) ÷ (entry − stop),
+capped at 20% of capital per stock.
+
+**Exit alerts for holdings** - max-loss hit, close below the chandelier trailing stop (22-day high − 3×ATR), Supertrend turning bearish,
+below 50-DMA with negative MACD, RSI > 78 with profit, your profit target reached, negative news, or the model turning SELL.
+
+⚠️ **This is an educational screening tool, not investment advice.** Signals are rule-based and will often be wrong; data can be delayed
+or missing. Always confirm with your own research or a SEBI-registered adviser, and never risk money you can't afford to lose.
+""")
