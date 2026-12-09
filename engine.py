@@ -797,7 +797,213 @@ def exit_check(sym: str, buy: float, qty: float, df: pd.DataFrame, res: Result |
 
 
 # ---------------------------------------------------------------------------
-# 7. DEMO DATA (offline testing)
+# 7. BACKTEST (technical signals replayed on past prices)
+# ---------------------------------------------------------------------------
+def tech_score_series(df: pd.DataFrame, bench: pd.Series | None = None) -> pd.Series:
+    """Vectorised version of score_technical(): the technical score for every day."""
+    c = df["Close"]
+    s = pd.Series(50.0, index=df.index)
+    has200 = df["SMA200"].notna()
+    s += np.where(has200, np.where(c > df["SMA200"], 10, -10), 0)
+    both = has200 & df["SMA50"].notna()
+    s += np.where(both, np.where(df["SMA50"] > df["SMA200"], 5, -5), 0)
+    s += np.where(c > df["EMA20"], 5, -5)
+    d = df["STdir"]
+    s += np.where(d == 1, 8, -8)
+    flipped = (d != d.shift()).astype(int).rolling(4).sum().fillna(0) > 0
+    s += np.where(flipped, np.where(d == 1, 4, -4), 0)
+    h = df["MACDhist"]
+    s += np.where(h > 0, 5, -5)
+    h3 = h.shift(3)
+    s += np.where((h3 <= 0) & (h > 0), 5, np.where((h3 >= 0) & (h < 0), -5, 0))
+    rv = df["RSI"]
+    up = has200 & (c > df["SMA200"])
+    rsi_pts = np.select(
+        [rv > 75, (rv >= 50) & (rv <= 65), (rv >= 30) & (rv < 42) & up, rv < 30],
+        [-7, 5, 7, np.where(up, 3, -3)], 0)
+    s += rsi_pts
+    s += np.where(df["ADX"] > 25, np.where(d == 1, 4, -4), 0)
+    spike = (df["VolAvg20"] > 0) & (df["Volume"] > 1.5 * df["VolAvg20"])
+    s += np.where(spike, np.where(c >= c.shift(), 5, -5), 0)
+    s += np.where(df["High20"].notna() & (c > df["High20"]), 4, 0)
+    s += np.where(df["High52"].notna() & (c >= 0.95 * df["High52"]) & up, 4, 0)
+    s += np.where(df["Low52"].notna() & (c <= 1.05 * df["Low52"]), -4, 0)
+    if bench is not None:
+        b = bench.reindex(df.index).ffill()
+        diff = ((c / c.shift(62) - 1) - (b / b.shift(62) - 1)) * 100
+        s += np.where(diff > 5, 5, np.where(diff < -5, -5, 0))
+    return s.clip(0, 100)
+
+
+def run_backtest(prices: dict, nifty: pd.DataFrame | None, years: float = 2.0,
+                 capital: float = 500_000, risk_pct: float = 1.0, max_pos: int = 10,
+                 buy_thr: float = 65, cost_pct: float = 0.15, use_regime: bool = True,
+                 use_target: bool = True, small_cap_full: bool = True) -> dict:
+    """
+    Simulates the app's technical rules day by day:
+      * signal at a day's close  -> order at next day's open
+      * BUY  : technical score >= buy_thr, Supertrend up, price above 200-DMA
+               (and Nifty above its 200-DMA if use_regime)
+      * EXIT : stop-loss (2xATR or Supertrend), optional 3R target, trailing stop
+               on the Supertrend once the trade is 1R in profit, or a SELL signal
+      * size : risk_pct of equity per trade, max 20% of equity per stock
+               (100% when capital < ₹50,000 so small accounts can buy a share)
+      * costs: cost_pct per side (brokerage + STT + charges + slippage)
+    """
+    bench = nifty["Close"] if nifty is not None and len(nifty) else None
+    syms, frames = [], {}
+    for s, raw in prices.items():
+        if raw is None or len(raw) < 260:
+            continue
+        df = add_indicators(raw)
+        df["TS"] = tech_score_series(df, bench)
+        frames[s] = df
+        syms.append(s)
+    if not syms:
+        return {"error": "Not enough price history to backtest."}
+
+    dates = bench.index if bench is not None else sorted(set().union(*[f.index for f in frames.values()]))
+    dates = pd.DatetimeIndex(dates)
+    start = dates[-1] - pd.Timedelta(days=int(365 * years))
+    first = max(250, int(np.searchsorted(dates, start)))
+    if first >= len(dates) - 20:
+        return {"error": "Not enough history for that test period - choose a shorter one."}
+
+    def panel(col):
+        return np.column_stack([frames[s][col].reindex(dates).to_numpy(dtype=float) for s in syms])
+
+    O, H, L, C = panel("Open"), panel("High"), panel("Low"), panel("Close")
+    A, ST, D, TS = panel("ATR"), panel("ST"), panel("STdir"), panel("TS")
+    S50, S200 = panel("SMA50"), panel("SMA200")
+    with np.errstate(invalid="ignore"):
+        buy = (TS >= buy_thr) & (D == 1) & (C > S200)
+        sell = (TS < 40) | ((D == -1) & (C < S50) & (TS < 45))
+    if bench is not None and use_regime:
+        b = bench.reindex(dates).ffill()
+        reg_ok = (b > b.rolling(200, min_periods=150).mean()).to_numpy()
+    else:
+        reg_ok = np.ones(len(dates), dtype=bool)
+
+    cost = cost_pct / 100
+    cap_frac = 1.0 if (small_cap_full and capital < 50_000) else 0.20
+    cash, pos, trades, curve = float(capital), {}, [], []
+    pend_buy, pend_sell = [], set()
+    last_px = np.full(len(syms), np.nan)
+    skipped_afford = 0
+
+    def close_pos(j, px, t, why):
+        nonlocal cash
+        p = pos.pop(j)
+        proceeds = p["qty"] * px * (1 - cost)
+        cash += proceeds
+        pnl = proceeds - p["cost_in"]
+        trades.append({"Symbol": syms[j], "Entry date": dates[p["t"]].date(), "Exit date": dates[t].date(),
+                       "Days": int((dates[t] - dates[p["t"]]).days), "Entry": p["entry"], "Exit": px,
+                       "Qty": p["qty"], "P&L ₹": pnl, "Return %": pnl / p["cost_in"] * 100,
+                       "R multiple": (px - p["entry"]) / p["R"], "Exit reason": why})
+
+    for t in range(first, len(dates)):
+        o, hi, lo, cl = O[t], H[t], L[t], C[t]
+        last_px = np.where(np.isnan(cl), last_px, cl)
+        equity_prev = curve[-1][1] if curve else capital
+        # 1) exits decided yesterday, at today's open
+        for j in list(pend_sell):
+            if j in pos and not np.isnan(o[j]):
+                close_pos(j, o[j], t, "Sell signal")
+        pend_sell.clear()
+        # 2) entries decided yesterday, at today's open
+        for j in pend_buy:
+            if j in pos or np.isnan(o[j]) or len(pos) >= max_pos:
+                continue
+            entry, atr_y = o[j], A[t - 1, j]
+            if np.isnan(atr_y) or atr_y <= 0:
+                continue
+            stop = entry - 2 * atr_y
+            st_y = ST[t - 1, j]
+            if D[t - 1, j] == 1 and not np.isnan(st_y) and entry - 3 * atr_y < st_y < entry - atr_y:
+                stop = st_y
+            R = entry - stop
+            if R <= 0:
+                continue
+            qty = int(equity_prev * risk_pct / 100 // R)
+            qty = min(qty, int(min(equity_prev * cap_frac, cash) // (entry * (1 + cost))))
+            if qty < 1:
+                skipped_afford += 1
+                continue
+            cin = qty * entry * (1 + cost)
+            cash -= cin
+            pos[j] = {"t": t, "entry": entry, "stop": stop, "R": R, "qty": qty, "cost_in": cin,
+                      "target": entry + 3 * R, "init_stop": stop}
+        pend_buy = []
+        # 3) intraday stop / target
+        for j in list(pos):
+            p = pos[j]
+            if np.isnan(lo[j]):
+                continue
+            if lo[j] <= p["stop"]:
+                px = min(o[j], p["stop"]) if not np.isnan(o[j]) else p["stop"]
+                close_pos(j, px, t, "Trailing stop" if p["stop"] > p["init_stop"] else "Stop-loss")
+            elif use_target and hi[j] >= p["target"]:
+                px = max(o[j], p["target"]) if not np.isnan(o[j]) else p["target"]
+                close_pos(j, px, t, "Target (3R)")
+        # 4) end of day: trail stops, read signals
+        for j, p in pos.items():
+            if not np.isnan(cl[j]) and cl[j] >= p["entry"] + p["R"] and D[t, j] == 1 and not np.isnan(ST[t, j]):
+                p["stop"] = max(p["stop"], ST[t, j])
+            if sell[t, j]:
+                pend_sell.add(j)
+        if t < len(dates) - 1 and reg_ok[t]:
+            slots = max_pos - (len(pos) - len(pend_sell))
+            if slots > 0:
+                cand = [j for j in np.where(buy[t])[0] if j not in pos]
+                cand.sort(key=lambda j: -TS[t, j])
+                pend_buy = cand[:slots]
+        mv = sum(p["qty"] * (last_px[j] if not np.isnan(last_px[j]) else p["entry"]) for j, p in pos.items())
+        curve.append((dates[t], cash + mv, len(pos)))
+
+    for j in list(pos):
+        close_pos(j, last_px[j], len(dates) - 1, "Still open at end")
+
+    eq = pd.DataFrame(curve, columns=["Date", "Strategy", "Positions"]).set_index("Date")
+    if bench is not None:
+        b = bench.reindex(eq.index).ffill()
+        eq["Nifty 50"] = capital * b / b.iloc[0]
+    tr = pd.DataFrame(trades)
+    return {"equity": eq, "trades": tr, "metrics": backtest_metrics(eq, tr, capital),
+            "skipped_afford": skipped_afford, "universe": len(syms),
+            "affordable": int(np.nansum(C[first] <= capital * cap_frac))}
+
+
+def _stats(series: pd.Series, capital: float) -> dict:
+    yrs = max((series.index[-1] - series.index[0]).days / 365.25, 1e-9)
+    total = series.iloc[-1] / capital - 1
+    cagr = (series.iloc[-1] / capital) ** (1 / yrs) - 1 if series.iloc[-1] > 0 else -1
+    dd = (series / series.cummax() - 1).min()
+    rets = series.pct_change().dropna()
+    sharpe = rets.mean() / rets.std() * np.sqrt(252) if rets.std() > 0 else 0.0
+    return {"total": total, "cagr": cagr, "maxdd": dd, "sharpe": sharpe}
+
+
+def backtest_metrics(eq: pd.DataFrame, tr: pd.DataFrame, capital: float) -> dict:
+    m = {"strategy": _stats(eq["Strategy"], capital)}
+    if "Nifty 50" in eq:
+        m["nifty"] = _stats(eq["Nifty 50"], capital)
+    if len(tr):
+        wins, losses = tr[tr["P&L ₹"] > 0], tr[tr["P&L ₹"] <= 0]
+        gp, gl = wins["P&L ₹"].sum(), -losses["P&L ₹"].sum()
+        m.update({"trades": len(tr), "win_rate": len(wins) / len(tr),
+                  "avg_win": wins["Return %"].mean() if len(wins) else 0.0,
+                  "avg_loss": losses["Return %"].mean() if len(losses) else 0.0,
+                  "profit_factor": gp / gl if gl > 0 else float("inf"),
+                  "avg_days": tr["Days"].mean(), "avg_R": tr["R multiple"].mean(),
+                  "exposure": (eq["Positions"] > 0).mean()})
+    else:
+        m.update({"trades": 0})
+    return m
+
+
+# ---------------------------------------------------------------------------
+# 8. DEMO DATA (offline testing)
 # ---------------------------------------------------------------------------
 def make_demo(n: int = 200, days: int = 500, seed: int = 7):
     rng = np.random.default_rng(seed)
