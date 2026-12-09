@@ -18,7 +18,7 @@ HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "holdings.c
 
 st.markdown("""
 <style>
-.block-container{padding-top:1.2rem;max-width:1400px}
+.block-container{padding-top:4.2rem;max-width:1400px}
 .sig{display:inline-block;padding:2px 10px;border-radius:12px;font-weight:600;font-size:0.85rem;color:#fff}
 .SB{background:#0a7d3b}.B{background:#2e9e5b}.H{background:#8a8a8a}.S{background:#c0392b}
 .card{border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px 14px;margin-bottom:10px}
@@ -37,13 +37,14 @@ with st.sidebar:
     st.header("⚙️ Settings")
     index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
                               help="Official NSE index lists, downloaded live")
-    demo = st.toggle("Demo mode (offline sample data)", value=False)
+    demo = st.toggle("Demo mode (offline sample data)", value=os.environ.get("DEMO") == "1")
     st.subheader("Score weights")
     wt = st.slider("Technical", 0.0, 1.0, 0.5, 0.05)
     wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05)
     wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
     st.subheader("Risk settings")
-    capital = st.number_input("Trading capital (₹)", 10000, 100_000_000, 500_000, 10000)
+    capital = st.number_input("Trading capital (₹)", 500, 100_000_000, 500_000, 500,
+                              help="Minimum ₹500. Below ₹50,000 one stock may use your whole capital.")
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
     max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
     target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
@@ -125,11 +126,23 @@ df = E.results_frame(results)
 risk_amt = capital * risk_pct / 100
 
 
+CAP_FRAC = 1.0 if capital < 50_000 else 0.20  # small accounts may put all capital in one stock
+
+
 def qty_for(r):
     entry = (r.entry_low + r.entry_high) / 2
     per = max(entry - r.stop, 0.01)
     q = int(risk_amt // per)
-    return min(q, int(capital * 0.2 // entry))  # cap any one stock at 20% of capital
+    return max(0, min(q, int(capital * CAP_FRAC // entry)))
+
+
+def qty_text(r):
+    q = qty_for(r)
+    if q >= 1:
+        return f"Suggested qty: {q} (risk ₹{risk_amt:,.0f})"
+    if r.price > capital:
+        return f"1 share costs ₹{r.price:,.0f} - more than your ₹{capital:,.0f} capital"
+    return f"Stop is too far for a ₹{risk_amt:,.0f} risk - 1 share would risk ₹{r.price - r.stop:,.0f}"
 
 
 # ---------------------------------------------------------------- header
@@ -154,11 +167,12 @@ c6.metric("Buy / Sell ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY',
 for n_ in regime.get("notes", []):
     st.info(n_)
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)", "ℹ️ How it works"])
+tab1, tab2, tab3, tab4, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)", "🧪 Backtest", "ℹ️ How it works"])
 
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
-    buys = [r for r in results if r.signal in ("STRONG BUY", "BUY")][:6]
+    afford_only = st.checkbox(f"Only show stocks I can afford with ₹{capital:,.0f}", value=capital < 50_000)
+    buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and (not afford_only or qty_for(r) >= 1)][:6]
     st.subheader("Top buy ideas now")
     if not buys:
         st.write("No stock passes the buy rules right now. Staying in cash is also a position.")
@@ -170,7 +184,7 @@ with tab1:
 {badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
 <span class='small'>LTP</span> ₹{r.price:,.1f} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
 🟢 {r.entry}<br>🔴 Stop-loss ₹{r.stop:,.1f} &nbsp; 🎯 ₹{r.target1:,.1f} / ₹{r.target2:,.1f}<br>
-<span class='small'>Suggested qty: {q} (risk ₹{risk_amt:,.0f})</span></div>""", unsafe_allow_html=True)
+<span class='small'>{qty_text(r)}</span></div>""", unsafe_allow_html=True)
 
     sells = [r for r in results if r.signal == "SELL / EXIT"]
     with st.expander(f"Weakest stocks - avoid / exit ({len(sells)})"):
@@ -240,7 +254,7 @@ with tab2:
 - **Stop-loss:** ₹{r.stop:,.1f} ({(r.stop / r.price - 1):+.1%})
 - **Target 1 (2R):** ₹{r.target1:,.1f} ({(r.target1 / r.price - 1):+.1%})
 - **Target 2 (3R):** ₹{r.target2:,.1f} ({(r.target2 / r.price - 1):+.1%})
-- **Position size:** {q} shares ≈ ₹{q * r.price:,.0f} (risking ₹{risk_amt:,.0f})
+- **Position size:** {qty_text(r) if q < 1 else f'{q} shares ≈ ₹{q * r.price:,.0f} (risking ₹{risk_amt:,.0f})'}
 - **Exit rule:** book half at T1, move stop to entry, trail the rest with Supertrend.
 """)
         if r.signal == "SELL / EXIT":
@@ -357,6 +371,145 @@ with tab4:
         st.dataframe(out.style.map(color, subset=["Action"]).format(
             {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}"}),
             hide_index=True, width="stretch")
+
+# ---------------------------------------------------------------- tab 6: backtest
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_prices_long(symbols):
+    return E.fetch_prices(list(symbols), period="5y")
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_nifty_long():
+    return E.fetch_index("^NSEI", period="5y")
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_backtest(key, _prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target):
+    return E.run_backtest(_prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target)
+
+
+with tab6:
+    st.subheader("Would these signals have made money?")
+    st.caption("Replays the app's technical BUY/EXIT rules day by day on past prices: buy at the next day's open, "
+               "exit at the stop-loss, target, trailing stop or a SELL signal, with costs included.")
+    a1, a2, a3, a4 = st.columns(4)
+    years = a1.selectbox("Test period", [1, 2, 3, 4] if not demo else [1], index=0 if demo else 1,
+                         format_func=lambda y: f"Last {y} year{'s' if y > 1 else ''}")
+    bt_cap = a2.number_input("Starting capital (₹)", 500, 100_000_000, int(capital), 500, key="bt_cap")
+    bt_risk = a3.slider("Risk per trade (%)", 0.25, 3.0, float(risk_pct), 0.25, key="bt_risk")
+    max_pos = a4.slider("Max stocks held at once", 1, 20, 10 if bt_cap >= 50_000 else 3)
+    b1, b2, b3, b4 = st.columns(4)
+    thr = b1.slider("Buy when technical score ≥", 50, 90, 65, 5)
+    cost = b2.slider("Costs per buy/sell (%)", 0.0, 0.5, 0.15, 0.05,
+                     help="Brokerage + STT + exchange charges + slippage. ~0.15% is typical for delivery trades.")
+    regime = b3.checkbox("Only buy when Nifty is above its 200-DMA", True)
+    target = b4.checkbox("Take profit at 3× risk", True)
+
+    if st.button("▶️ Run backtest", type="primary"):
+        if demo:
+            bt_prices, bt_nifty = prices, nifty
+        else:
+            with st.spinner("Downloading 5 years of prices for every stock (first run ~1 min)…"):
+                bt_prices = c_prices_long(tuple(uni["symbol"]))
+                bt_nifty = c_nifty_long()
+        with st.spinner("Simulating every trading day…"):
+            key = (demo, index_name, len(bt_prices))
+            st.session_state.bt = c_backtest(key, bt_prices, bt_nifty, years, float(bt_cap), bt_risk,
+                                             max_pos, thr, cost, regime, target)
+            st.session_state.bt_cap_used = bt_cap
+
+    bt = st.session_state.get("bt")
+    if bt is None:
+        st.info("Choose your settings and press **Run backtest**.")
+    elif "error" in bt:
+        st.error(bt["error"])
+    else:
+        m, eq, tr = bt["metrics"], bt["equity"], bt["trades"]
+        cap0 = st.session_state.get("bt_cap_used", bt_cap)
+        s_, n_ = m["strategy"], m.get("nifty")
+        if demo:
+            st.warning("Demo mode: these results use synthetic prices and mean nothing. Turn demo mode off for a real test.")
+        beat = n_ is not None and s_["cagr"] > n_["cagr"]
+        if m["trades"] == 0:
+            st.error("No trades were taken. Try a lower buy threshold or more capital.")
+        elif n_ is not None:
+            msg = (f"The strategy returned **{s_['total']:+.1%}** ({s_['cagr']:+.1%} a year) against **{n_['total']:+.1%}** "
+                   f"for simply holding the Nifty 50. Worst fall from a peak: **{s_['maxdd']:.1%}** vs {n_['maxdd']:.1%}.")
+            if beat and s_["total"] > 0:
+                st.success("✅ Made money and beat the Nifty. " + msg)
+            elif beat:
+                st.warning("⚠️ Lost money, but less than the Nifty. " + msg)
+            else:
+                st.error("❌ Did not beat simply holding the Nifty. " + msg)
+        k = st.columns(6)
+        k[0].metric("Final value", f"₹{eq['Strategy'].iloc[-1]:,.0f}", f"{s_['total']:+.1%}")
+        k[1].metric("Return per year", f"{s_['cagr']:+.1%}", f"Nifty {n_['cagr']:+.1%}" if n_ else None, delta_color="off")
+        k[2].metric("Worst drawdown", f"{s_['maxdd']:.1%}")
+        k[3].metric("Trades", f"{m['trades']}")
+        if m["trades"]:
+            k[4].metric("Win rate", f"{m['win_rate']:.0%}")
+            k[5].metric("Profit factor", "∞" if m["profit_factor"] == float("inf") else f"{m['profit_factor']:.2f}",
+                        help="Total profit ÷ total loss. Above 1.0 = made money overall; above 1.5 is good.")
+            st.caption(f"Average winner {m['avg_win']:+.1f}% · average loser {m['avg_loss']:+.1f}% · "
+                       f"average hold {m['avg_days']:.0f} days · average {m['avg_R']:+.2f}R per trade · "
+                       f"invested {m['exposure']:.0%} of the time")
+        if bt["skipped_afford"]:
+            st.caption(f"{bt['skipped_afford']} buy signals were skipped because one share cost more than the capital "
+                       f"or risk allowed. {bt['affordable']} of {bt['universe']} stocks were affordable at the start.")
+
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.72, 0.28], vertical_spacing=0.04)
+        fig.add_trace(go.Scatter(x=eq.index, y=eq["Strategy"], name="Strategy", line=dict(color="#0a7d3b", width=2)), 1, 1)
+        if "Nifty 50" in eq:
+            fig.add_trace(go.Scatter(x=eq.index, y=eq["Nifty 50"], name="Nifty 50 (buy & hold)",
+                                     line=dict(color="#7f8c8d", width=1.5, dash="dot")), 1, 1)
+        dd = (eq["Strategy"] / eq["Strategy"].cummax() - 1) * 100
+        fig.add_trace(go.Scatter(x=eq.index, y=dd, name="Drawdown %", fill="tozeroy", line=dict(color="#c0392b", width=1)), 2, 1)
+        fig.update_layout(height=520, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.04, x=0))
+        fig.update_yaxes(title_text="₹ value", row=1, col=1)
+        fig.update_yaxes(title_text="Drawdown %", row=2, col=1)
+        st.plotly_chart(fig, width="stretch")
+
+        if len(tr):
+            c1, c2 = st.columns([1, 2])
+            with c1:
+                st.markdown("**How trades ended**")
+                g = tr.groupby("Exit reason").agg(Trades=("P&L ₹", "size"), Win_rate=("P&L ₹", lambda x: (x > 0).mean() * 100),
+                                                  Total_PnL=("P&L ₹", "sum")).reset_index()
+                st.dataframe(g, hide_index=True, width="stretch", column_config={
+                    "Win_rate": st.column_config.NumberColumn("Win %", format="%.0f"),
+                    "Total_PnL": st.column_config.NumberColumn("Total P&L", format="₹%.0f")})
+                st.markdown("**Best and worst stocks**")
+                bys = tr.groupby("Symbol")["P&L ₹"].sum().sort_values()
+                st.dataframe(pd.concat([bys.tail(5)[::-1], bys.head(5)]).rename("P&L ₹").reset_index(), hide_index=True,
+                             width="stretch", column_config={"P&L ₹": st.column_config.NumberColumn(format="₹%.0f")})
+            with c2:
+                st.markdown("**Returns by month**")
+                mon = eq["Strategy"].resample("ME").last()
+                mon = pd.concat([pd.Series([cap0], index=[eq.index[0] - pd.Timedelta(days=1)]), mon]).pct_change().dropna() * 100
+                mt = pd.DataFrame({"Year": mon.index.year, "Month": mon.index.strftime("%b"), "r": mon.values})
+                piv = mt.pivot_table(index="Year", columns="Month", values="r", sort=False)
+                st.dataframe(piv.style.format("{:+.1f}%", na_rep="").map(
+                    lambda v: "" if pd.isna(v) else ("color:#0a7d3b" if v > 0 else "color:#c0392b")), width="stretch")
+            st.markdown("**Every trade**")
+            st.dataframe(tr.sort_values("Entry date", ascending=False), hide_index=True, width="stretch", height=380,
+                         column_config={"Entry": st.column_config.NumberColumn(format="₹%.2f"),
+                                        "Exit": st.column_config.NumberColumn(format="₹%.2f"),
+                                        "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"),
+                                        "Return %": st.column_config.NumberColumn(format="%+.1f"),
+                                        "R multiple": st.column_config.NumberColumn(format="%+.2f")})
+            st.download_button("⬇️ Download trades (CSV)", tr.to_csv(index=False).encode(), "backtest_trades.csv", "text/csv")
+
+        with st.expander("⚠️ Read before trusting these numbers"):
+            st.markdown("""
+- **Survivorship bias:** it tests today's index members. Stocks that crashed and left the index over these years are missing,
+  so results look **better than reality**.
+- **Technical rules only:** past fundamentals and past news aren't available for free, so the fundamental and news parts
+  of the live score are not tested.
+- **Fills are idealised:** it assumes you got the exact opening price and your stop price (or the opening price on a gap down).
+  Real fills, circuits and illiquid stocks can be worse.
+- **Past results don't predict future ones.** A rule that worked in a rising market can fail in a falling one.
+  Change the settings and see whether results hold up, or only work for one lucky combination.
+""")
 
 # ---------------------------------------------------------------- tab 5: method
 with tab5:
