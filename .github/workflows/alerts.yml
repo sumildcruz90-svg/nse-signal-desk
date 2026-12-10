@@ -1,0 +1,73 @@
+# Telegram alerts for Signal Desk. Setup: sidebar → "📲 Phone alerts (Telegram)" on the website.
+# Needs repository secrets TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (and SYNC_CODE for holding alerts).
+# Optional repository variable ALERT_MARKETS, e.g. "india,crypto" (default: india).
+name: Telegram alerts
+
+on:
+  schedule:
+    - cron: "*/30 3-10 * * 1-5"   # Indian stocks + ETFs: every 30 min, ~9 AM-4:30 PM IST, Mon-Fri
+    - cron: "15 14-21 * * 1-5"    # Foreign stocks: hourly in New York trading hours
+    - cron: "45 */2 * * *"        # Crypto + memecoins: every 2 hours, every day
+  workflow_dispatch:
+    inputs:
+      markets:
+        description: "Markets to check now (india, etf, foreign, crypto, meme)"
+        default: "india"
+        required: false
+      test:
+        description: "Send a message even if nothing is new"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-alerts
+  cancel-in-progress: false
+
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}
+    steps:
+      - name: Skip (no Telegram secrets yet)
+        if: env.HAS_TOKEN != 'true'
+        run: echo "Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID repository secrets to turn alerts on."
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+      - uses: actions/setup-python@v5
+        if: env.HAS_TOKEN == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          pip install pandas numpy yfinance feedparser vaderSentiment requests cryptography
+          mkdir -p .alert_cache
+      - name: Restore alert memory
+        if: env.HAS_TOKEN == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .alert_cache
+          key: alert-state-${{ github.run_id }}
+          restore-keys: alert-state-
+      - name: Check signals and send alerts
+        if: env.HAS_TOKEN == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SYNC_CODE: ${{ secrets.SYNC_CODE }}
+          ALERT_MARKETS: ${{ vars.ALERT_MARKETS || 'india' }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MARKETS: ${{ github.event.inputs.markets }}
+          TEST: ${{ github.event.inputs.test }}
+        run: python alerts.py
+      - name: Save alert memory
+        if: always() && env.HAS_TOKEN == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .alert_cache
+          key: alert-state-${{ github.run_id }}
