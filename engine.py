@@ -788,6 +788,85 @@ def results_frame(results: list[Result]) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# 5b. BROKER CONNECTION (read-only: available funds)
+# ---------------------------------------------------------------------------
+class BrokerError(Exception):
+    pass
+
+
+UPSTOX_API = "https://api.upstox.com/v2"
+
+
+def broker_funds(broker: str, token: str) -> tuple[float, dict]:
+    """Money available to buy shares, read from the broker. Returns (amount, raw details).
+    Read-only: this only asks for the balance and never places orders."""
+    token = (token or "").strip()
+    if not token:
+        raise BrokerError("Paste your access token first.")
+    if broker == "Upstox":
+        if requests is None:
+            raise BrokerError("The requests package is missing.")
+        try:
+            r = requests.get(f"{UPSTOX_API}/user/get-funds-and-margin", timeout=15,
+                             headers={"Accept": "application/json", "Authorization": f"Bearer {token}"})
+            j = r.json()
+        except Exception as e:
+            raise BrokerError(f"Could not reach Upstox ({type(e).__name__}).")
+        if r.status_code != 200 or j.get("status") != "success":
+            err = (j.get("errors") or [{}])[0]
+            msg = err.get("message") or f"HTTP {r.status_code}"
+            if r.status_code == 401:
+                msg = "Token rejected or expired - Upstox tokens last one day, log in again."
+            raise BrokerError(f"Upstox: {msg} (funds are unavailable 12:00-5:30 AM)")
+        eq = (j.get("data") or {}).get("equity") or {}
+        if eq.get("available_margin") is None:
+            raise BrokerError("Upstox did not return an available balance.")
+        return float(eq["available_margin"]), eq
+    if broker == "Groww":
+        try:
+            from growwapi import GrowwAPI
+        except Exception:
+            raise BrokerError("The growwapi package is not installed.")
+        try:
+            d = GrowwAPI(token).get_available_margin_details() or {}
+        except Exception as e:
+            text = str(e)[:160]
+            if "401" in text or "auth" in text.lower() or "token" in text.lower():
+                text = "Token rejected or expired - Groww tokens expire daily at 6 AM, generate a new one."
+            raise BrokerError(f"Groww: {text}")
+        eqd = d.get("equity_margin_details") or {}
+        bal = eqd.get("cnc_balance_available")
+        if bal is None:
+            bal = d.get("clear_cash")
+        if bal is None:
+            raise BrokerError("Groww did not return an available balance.")
+        return float(bal), d
+    raise BrokerError("Choose Groww or Upstox.")
+
+
+def upstox_login_url(api_key: str, redirect_uri: str, state: str = "nse") -> str:
+    from urllib.parse import urlencode
+    return f"{UPSTOX_API}/login/authorization/dialog?" + urlencode(
+        {"response_type": "code", "client_id": api_key, "redirect_uri": redirect_uri, "state": state})
+
+
+def upstox_exchange_code(code: str, api_key: str, api_secret: str, redirect_uri: str) -> str:
+    """Swap the one-time login code for a day's access token."""
+    try:
+        r = requests.post(f"{UPSTOX_API}/login/authorization/token", timeout=15,
+                          headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+                          data={"code": code, "client_id": api_key, "client_secret": api_secret,
+                                "redirect_uri": redirect_uri, "grant_type": "authorization_code"})
+        j = r.json()
+    except Exception as e:
+        raise BrokerError(f"Could not reach Upstox ({type(e).__name__}).")
+    if r.status_code != 200 or not j.get("access_token"):
+        err = (j.get("errors") or [{}])[0]
+        raise BrokerError("Upstox login failed: " + (err.get("message") or f"HTTP {r.status_code}"))
+    return j["access_token"]
+
+
+# ---------------------------------------------------------------------------
 # 6. EXIT MONITOR FOR HOLDINGS
 # ---------------------------------------------------------------------------
 def exit_check(sym: str, buy: float, qty: float, df: pd.DataFrame, res: Result | None,
