@@ -3,7 +3,8 @@ NSE Stock Signal App - Streamlit UI
 Run:  streamlit run app.py
 """
 import os
-from datetime import datetime
+import time
+from datetime import datetime, time as dtime
 
 import numpy as np
 import pandas as pd
@@ -48,10 +49,12 @@ with st.sidebar:
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
     max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
     target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
+    auto = st.toggle("Auto-refresh every 5 min while market is open", value=True,
+                     help="Mon-Fri, 9:15 AM - 3:30 PM IST. Exchange holidays are not detected.")
     if st.button("🔄 Refresh all data", width="stretch"):
         st.cache_data.clear()
         st.rerun()
-    st.caption("Prices: Yahoo Finance (≈15 min delay). News: ET, Moneycontrol, Mint, "
+    st.caption("Prices: Yahoo Finance (≈15 min delay), re-checked every 5 min during market hours. News: ET, Moneycontrol, Mint, "
                "Business Standard, NDTV Profit, Google News.")
 
 
@@ -61,7 +64,16 @@ def c_universe(name):
     return E.load_universe(name)
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+REFRESH_SEC = 300  # auto-refresh interval during market hours
+LIVE_TTL = 270     # price/news cache just under the refresh interval, so each refresh gets new data
+
+
+def market_open(now=None):
+    now = now or datetime.now(E.IST)
+    return now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
 def c_prices(symbols):
     return E.fetch_prices(list(symbols))
 
@@ -71,13 +83,13 @@ def c_funds(symbols):
     return E.fetch_fundamentals(list(symbols))
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
 def c_news(symbols, names):
     uni = pd.DataFrame({"symbol": symbols, "name": names, "sector": ""})
     return E.tag_news(E.fetch_market_news(), E.build_alias_map(uni))
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
 def c_index():
     return E.fetch_index("^NSEI"), E.fetch_index("^INDIAVIX"), E.fetch_index("^NSEBANK")
 
@@ -114,6 +126,17 @@ def load_all():
     return uni, note, prices, funds, news, nifty, vix, bank
 
 
+st.session_state["_last_full_run"] = time.time()
+
+
+@st.fragment(run_every=30)
+def _auto_refresh():
+    """Checks every 30 s; reruns the whole app once 5 minutes have passed during market hours."""
+    if auto and not demo and market_open() and time.time() - st.session_state.get("_last_full_run", 0) >= REFRESH_SEC:
+        st.rerun(scope="app")
+
+
+_auto_refresh()
 loaded = load_all()
 if loaded is None:
     st.error("Price download failed (internet / Yahoo Finance blocked?). Switch on **Demo mode** in the sidebar to try the app.")
@@ -136,6 +159,22 @@ def qty_for(r):
     return max(0, min(q, int(capital * CAP_FRAC // entry)))
 
 
+def since_text(r):
+    if r.fresh:
+        return "🆕 <b>New today</b> - signal started on the latest trading day"
+    word = {"STRONG BUY": "Bullish", "BUY": "Bullish", "SELL / EXIT": "Bearish"}.get(r.signal, "Neutral")
+    return f"{word} since {r.since.strftime('%d %b')} ({r.sessions} sessions)"
+
+
+def card(r):
+    return f"""<div class='card'><b>{r.symbol}</b> <span class='small'>{r.name[:28]}</span><br>
+{badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
+<span class='small'>{since_text(r)}</span><br>
+<span class='small'>LTP</span> ₹{r.price:,.1f} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
+🟢 {r.entry}<br>🔴 Stop-loss ₹{r.stop:,.1f} &nbsp; 🎯 ₹{r.target1:,.1f} / ₹{r.target2:,.1f}<br>
+<span class='small'>{qty_text(r)}</span></div>"""
+
+
 def qty_text(r):
     q = qty_for(r)
     if q >= 1:
@@ -147,10 +186,20 @@ def qty_text(r):
 
 # ---------------------------------------------------------------- header
 st.title("📈 NSE Signal Desk")
-st.caption(f"{note} · updated {datetime.now(E.IST).strftime('%d %b %Y, %I:%M %p IST')} · "
-           "Educational tool, not investment advice.")
+asof = max((r.asof for r in results if r.asof), default=None)
+st.caption(f"{note} · prices up to **{asof.strftime('%a %d %b %Y') if asof else '—'}** · "
+           f"refreshed {datetime.now(E.IST).strftime('%d %b, %I:%M %p IST')} · Educational tool, not investment advice.")
+_now = datetime.now(E.IST)
+if asof and not demo and _now.weekday() < 5 and _now.hour >= 16 and asof < _now.date():
+    st.info(f"Today's closing prices aren't in yet (latest is {asof.strftime('%d %b')}). "
+            "Yahoo Finance usually updates within an hour of the 3:30 PM close - press **Refresh all data** later.")
 if demo:
     st.warning("Demo mode: all prices, fundamentals and headlines are synthetic sample data.")
+elif market_open():
+    nxt = datetime.fromtimestamp(st.session_state["_last_full_run"] + REFRESH_SEC, E.IST).strftime("%I:%M %p")
+    st.warning("📡 **Market is open - signals are provisional.** Today's candle is still forming, so a BUY or SELL "
+               "can change before the 3:30 PM close. Signals are most reliable after about 4 PM. "
+               + (f"Next auto-refresh around {nxt} (prices are ~15 min delayed)." if auto else "Auto-refresh is off."))
 
 above200 = np.mean([d["Close"].iloc[-1] > d["SMA200"].iloc[-1] for d in ind.values() if pd.notna(d["SMA200"].iloc[-1])]) if ind else 0
 counts = df["Signal"].value_counts()
@@ -172,19 +221,34 @@ tab1, tab2, tab3, tab4, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analys
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
     afford_only = st.checkbox(f"Only show stocks I can afford with ₹{capital:,.0f}", value=capital < 50_000)
-    buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and (not afford_only or qty_for(r) >= 1)][:6]
-    st.subheader("Top buy ideas now")
-    if not buys:
+    ok = lambda r: not afford_only or qty_for(r) >= 1
+    day = asof.strftime('%d %b') if asof else "today"
+    fresh_buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and r.fresh and ok(r)]
+    fresh_exits = [r for r in results if r.signal == "SELL / EXIT" and r.fresh]
+    st.subheader(f"🆕 Turned bullish today ({day})")
+    if fresh_buys:
+        cols = st.columns(3)
+        for i, r in enumerate(fresh_buys[:9]):
+            with cols[i % 3]:
+                st.markdown(card(r), unsafe_allow_html=True)
+        if len(fresh_buys) > 9:
+            st.caption(f"+{len(fresh_buys) - 9} more - tick 'Only new today' in the screener below to see all.")
+    else:
+        st.write(f"No stock turned bullish on {day}. The ideas below have been bullish for a few days already.")
+    if fresh_exits:
+        st.caption("🔻 Turned bearish today: " + ", ".join(r.symbol for r in fresh_exits[:20]) +
+                   (" …" if len(fresh_exits) > 20 else "") + " - check these if you hold them.")
+
+    buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and not r.fresh and ok(r)][:6]
+    st.subheader("Strongest ongoing buy ideas")
+    st.caption("Highest scores among stocks that turned bullish earlier. The later you join a move, "
+               "the more it may already have run, so the entry zone matters more.")
+    if not buys and not fresh_buys:
         st.write("No stock passes the buy rules right now. Staying in cash is also a position.")
     cols = st.columns(3)
     for i, r in enumerate(buys):
-        q = qty_for(r)
         with cols[i % 3]:
-            st.markdown(f"""<div class='card'><b>{r.symbol}</b> <span class='small'>{r.name[:28]}</span><br>
-{badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
-<span class='small'>LTP</span> ₹{r.price:,.1f} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
-🟢 {r.entry}<br>🔴 Stop-loss ₹{r.stop:,.1f} &nbsp; 🎯 ₹{r.target1:,.1f} / ₹{r.target2:,.1f}<br>
-<span class='small'>{qty_text(r)}</span></div>""", unsafe_allow_html=True)
+            st.markdown(card(r), unsafe_allow_html=True)
 
     sells = [r for r in results if r.signal == "SELL / EXIT"]
     with st.expander(f"Weakest stocks - avoid / exit ({len(sells)})"):
@@ -192,11 +256,14 @@ with tab1:
                      hide_index=True, width="stretch")
 
     st.subheader("Full screener")
-    f1, f2, f3 = st.columns([2, 2, 1])
+    f1, f2, f3, f4 = st.columns([2, 2, 1, 1])
     sig_f = f1.multiselect("Signal", ["STRONG BUY", "BUY", "HOLD / WATCH", "SELL / EXIT"], default=["STRONG BUY", "BUY"])
     sec_f = f2.multiselect("Sector", sorted(df["Sector"].dropna().unique()))
     min_s = f3.number_input("Min score", 0, 100, 0)
+    only_new = f4.checkbox("Only new today", help="Signals that started on the latest trading day")
     view = df[df["Signal"].isin(sig_f or df["Signal"].unique()) & (df["Score"] >= min_s)]
+    if only_new:
+        view = view[view["New today"] == "🆕"]
     if sec_f:
         view = view[view["Sector"].isin(sec_f)]
     st.dataframe(view, hide_index=True, width="stretch", height=520, column_config={
@@ -206,6 +273,7 @@ with tab1:
         "1D %": st.column_config.NumberColumn(format="%+.2f"), "1M %": st.column_config.NumberColumn(format="%+.1f"),
         "RSI": st.column_config.NumberColumn(format="%.0f"), "Stop": st.column_config.NumberColumn(format="₹%.1f"),
         "Target 1": st.column_config.NumberColumn(format="₹%.1f"), "Target 2": st.column_config.NumberColumn(format="₹%.1f"),
+        "Since": st.column_config.DateColumn(format="DD MMM"), "Days": st.column_config.NumberColumn(help="Trading sessions the signal has lasted"),
     })
     st.download_button("⬇️ Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
 
@@ -215,6 +283,7 @@ with tab2:
     pick = st.selectbox("Choose a stock", opts, format_func=lambda s: f"{s} - {by_sym[s].name} ({by_sym[s].signal})")
     r, d = by_sym[pick], ind[pick].iloc[-250:]
     st.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
+    st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}</span>", unsafe_allow_html=True)
     m = st.columns(6)
     m[0].metric("Price", f"₹{r.price:,.2f}", f"{r.chg1d:+.2%}")
     m[1].metric("Overall score", f"{r.score:.0f}/100")
@@ -534,6 +603,10 @@ and scored with a finance-tuned sentiment model (e.g. *upgrade, order win, profi
 | BUY | score ≥ 60, technical ≥ 55, Supertrend up |
 | SELL / EXIT | score < 40, or Supertrend down + below 50-DMA + weak technicals |
 | HOLD / WATCH | everything else |
+
+**New today vs since** - the app replays each stock's signal over recent days (price-based parts change daily; fundamentals and news
+are held at today's values) to find when the current bullish / neutral / bearish run began. **🆕 New today** means it started on the
+latest trading day; "Bullish since 4 Dec" means the stock has qualified every day since then.
 
 **Entry / exit plan** - buy zone near price (or wait for a pullback to the 20-EMA if the stock is stretched more than 1 ATR above it).
 Stop-loss = 2×ATR below entry or the Supertrend line. Targets at 2× and 3× the risk. Position size = (capital × risk %) ÷ (entry − stop),
