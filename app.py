@@ -299,6 +299,88 @@ c6.metric("Buy / Sell ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY',
 for n_ in regime.get("notes", []):
     st.info(n_)
 
+# ---------------------------------------------------------------- portfolio state (shared by Signals and My portfolio)
+HCOLS = ["Symbol", "Buy price", "Qty", "Stop loss", "Take profit"]
+
+
+def norm_hold(dfh):
+    """Make sure holdings have every column (older CSVs have no stop-loss / take-profit)."""
+    dfh = dfh.copy()
+    for c in HCOLS:
+        if c not in dfh.columns:
+            dfh[c] = np.nan
+    for c in HCOLS[1:]:
+        dfh[c] = pd.to_numeric(dfh[c], errors="coerce")
+    return dfh[HCOLS]
+
+
+if "hold" not in st.session_state:
+    try:
+        st.session_state.hold = pd.read_csv(HOLD_FILE)
+    except Exception:
+        st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
+st.session_state.hold = norm_hold(st.session_state.hold)
+st.session_state.setdefault("closed", [])
+st.session_state.setdefault("hold_ver", 0)
+st.session_state.setdefault("last_exit", None)
+
+
+def set_holdings(dfh):
+    """Replace holdings and reset the editor so its old edits don't re-apply."""
+    st.session_state.hold = norm_hold(dfh).reset_index(drop=True)
+    st.session_state.hold_ver += 1
+    try:
+        st.session_state.hold.to_csv(HOLD_FILE, index=False)
+    except Exception:
+        pass
+
+
+def cash_left(dfh=None):
+    dfh = st.session_state.hold if dfh is None else dfh
+    try:
+        invested = float((pd.to_numeric(dfh["Buy price"], errors="coerce") * pd.to_numeric(dfh["Qty"], errors="coerce")).sum())
+    except Exception:
+        invested = 0.0
+    return max(0.0, capital - invested), invested
+
+
+def buy_plan(r, cash):
+    """Quantity to buy now at the latest price, plus a take-profit that is always above the buy price."""
+    px, per = r.price, r.price - r.stop
+    if per <= 0:
+        return 0, None
+    q = int(min(risk_amt // per, capital * CAP_FRAC // px, cash // px))
+    tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per
+    return max(q, 0), tp
+
+
+def buy_now(r, q, tp, base=None):
+    base = st.session_state.hold if base is None else base
+    row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
+                        "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
+    set_holdings(pd.concat([base.dropna(how="all"), row], ignore_index=True))
+    st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} · stop ₹{r.stop:,.2f} · take-profit ₹{tp:,.2f}. "
+             "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
+
+
+def buy_button(r, where):
+    """Buy button under a signal card: adds the stock to My portfolio in one click."""
+    held = {str(x).strip().upper() for x in st.session_state.hold["Symbol"].dropna()}
+    if r.symbol in held:
+        st.button("✓ In your portfolio", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
+        return
+    q, tp = buy_plan(r, cash_left()[0])
+    if q < 1:
+        st.button("Can't afford with your capital", key=f"{where}_na_{r.symbol}", disabled=True, width="stretch")
+        return
+    if st.button(f"Buy {q} @ ₹{r.price:,.2f}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
+                 type="primary", width="stretch",
+                 help=f"Adds {q} shares to My portfolio with stop-loss ₹{r.stop:,.2f} and take-profit ₹{tp:,.2f}. "
+                      "It does not place an order at your broker."):
+        buy_now(r, q, tp)
+        st.rerun()
+
+
 tab1, tab2, tab3, tab4, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)", "🧪 Backtest", "ℹ️ How it works"])
 
 # ---------------------------------------------------------------- tab 1: signals
@@ -314,6 +396,7 @@ with tab1:
         for i, r in enumerate(fresh_buys[:9]):
             with cols[i % 3]:
                 st.markdown(card(r), unsafe_allow_html=True)
+                buy_button(r, "new")
         if len(fresh_buys) > 9:
             st.caption(f"+{len(fresh_buys) - 9} more - tick 'Only new today' in the screener below to see all.")
     else:
@@ -332,6 +415,7 @@ with tab1:
     for i, r in enumerate(buys):
         with cols[i % 3]:
             st.markdown(card(r), unsafe_allow_html=True)
+            buy_button(r, "top")
 
     sells = [r for r in results if r.signal == "SELL / EXIT"]
     with st.expander(f"Weakest stocks - avoid / exit ({len(sells)})"):
@@ -469,37 +553,6 @@ with tab4:
     st.subheader("Your holdings - when to exit")
     st.caption("Enter what you own. The app checks stop-loss, trailing stop, trend change, overbought levels, "
                "your profit target and negative news every time data refreshes.")
-    if "hold" not in st.session_state:
-        try:
-            st.session_state.hold = pd.read_csv(HOLD_FILE)
-        except Exception:
-            st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
-    HCOLS = ["Symbol", "Buy price", "Qty", "Stop loss", "Take profit"]
-
-    def norm_hold(dfh):
-        """Make sure holdings have every column (older CSVs have no stop-loss / take-profit)."""
-        dfh = dfh.copy()
-        for c in HCOLS:
-            if c not in dfh.columns:
-                dfh[c] = np.nan
-        for c in HCOLS[1:]:
-            dfh[c] = pd.to_numeric(dfh[c], errors="coerce")
-        return dfh[HCOLS]
-
-    st.session_state.hold = norm_hold(st.session_state.hold)
-    st.session_state.setdefault("closed", [])
-    st.session_state.setdefault("hold_ver", 0)
-    st.session_state.setdefault("last_exit", None)
-
-    def set_holdings(dfh):
-        """Replace holdings and reset the editor so its old edits don't re-apply."""
-        st.session_state.hold = norm_hold(dfh).reset_index(drop=True)
-        st.session_state.hold_ver += 1
-        try:
-            st.session_state.hold.to_csv(HOLD_FILE, index=False)
-        except Exception:
-            pass
-
     up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty; optional Stop loss, Take profit)", type="csv")
     if up is not None and st.session_state.get("_last_upload") != up.file_id:
         try:
