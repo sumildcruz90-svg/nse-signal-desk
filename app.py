@@ -56,15 +56,31 @@ st.session_state.setdefault("capital_input", 500_000)
 def broker_connect(broker, token):
     try:
         amt, _ = E.broker_funds(broker, token)
-        st.session_state.broker_conn = {"broker": broker, "token": token.strip(), "amt": amt, "ts": time.time()}
+        st.session_state.broker_conn = {"broker": broker, "token": token.strip() if isinstance(token, str) else token,
+                                        "amt": amt, "ts": time.time()}
         st.session_state.broker_err = None
     except E.BrokerError as e:
         st.session_state.broker_err = str(e)
 
 
+def angel_connect():
+    """Angel One: log in with API key + client ID + MPIN + 6-digit code, then read the balance."""
+    try:
+        sess = E.angel_login(st.session_state.get("angel_key"), st.session_state.get("angel_client"),
+                             st.session_state.get("angel_mpin"), st.session_state.get("angel_totp"))
+        broker_connect("Angel One", sess)
+    except E.BrokerError as e:
+        st.session_state.broker_err = str(e)
+    # never keep the MPIN or the one-time code around after trying
+    st.session_state.angel_mpin = ""
+    st.session_state.angel_totp = ""
+
+
 def broker_disconnect():
     st.session_state.broker_conn = None
     st.session_state.broker_token = ""
+    for k in ("angel_mpin", "angel_totp"):
+        st.session_state[k] = ""
     st.session_state.broker_err = None
 
 
@@ -99,27 +115,38 @@ with st.sidebar:
     wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
     st.subheader("Risk settings")
     conn = st.session_state.broker_conn
-    with st.expander("🔗 Connect Groww / Upstox" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
-        broker = st.selectbox("Broker", ["Groww", "Upstox"], key="broker_name")
+    with st.expander("🔗 Connect Groww / Upstox / Angel One" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
+        broker = st.selectbox("Broker", ["Groww", "Upstox", "Angel One"], key="broker_name")
         if broker == "Upstox" and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
             st.link_button("Log in with Upstox", E.upstox_login_url(UPSTOX_CFG["key"], UPSTOX_CFG["redirect"]), width="stretch")
             st.caption("…or paste a token below.")
-        token = st.text_input("Access token", type="password", key="broker_token",
-                              help=("Groww app/website → Trading APIs → generate an access token (expires 6 AM daily)."
-                                    if broker == "Groww" else
-                                    "Upstox developer app → generate an access token (valid for one day)."))
+        if broker == "Angel One":
+            st.text_input("SmartAPI key", type="password", key="angel_key",
+                          help="Create a free app at smartapi.angelone.in to get an API key.")
+            st.text_input("Client ID", key="angel_client", help="Your Angel One client code, e.g. A123456")
+            st.text_input("MPIN", type="password", key="angel_mpin", help="Your 4-digit Angel One MPIN. Cleared right after login.")
+            st.text_input("6-digit authenticator code", key="angel_totp", max_chars=6,
+                          help="The current code from your authenticator app (set up once at smartapi.angelone.in/enable-totp).")
+        else:
+            st.text_input("Access token", type="password", key="broker_token",
+                          help=("Groww app/website → Trading APIs → generate an access token (expires 6 AM daily)."
+                                if broker == "Groww" else
+                                "Upstox developer app → generate an access token (valid for one day)."))
         k1, k2 = st.columns(2)
         k1.button("Connect", width="stretch", type="primary",
-                  on_click=lambda: broker_connect(st.session_state.broker_name, st.session_state.broker_token))
+                  on_click=angel_connect if broker == "Angel One" else
+                  (lambda: broker_connect(st.session_state.broker_name, st.session_state.broker_token)))
         if conn:
             k2.button("Disconnect", width="stretch", on_click=broker_disconnect)
         if conn:
             st.success(f"{conn['broker']}: ₹{conn['amt']:,.2f} available to trade "
                        f"(checked {datetime.fromtimestamp(conn['ts'], E.IST).strftime('%I:%M %p')})")
+        if conn and conn["broker"] == "Angel One":
+            st.caption("Angel One's 'available cash' can include margin, so it may be a little more than your own cash.")
         if st.session_state.broker_err:
             st.error(st.session_state.broker_err)
-        st.caption("Read-only: the app only reads your balance and never places orders. Your token stays in this "
-                   "browser session's memory - it isn't saved or sent anywhere else, and you paste it again next visit.")
+        st.caption("Read-only: the app only reads your balance and never places orders. Your login stays in this "
+                   "browser session's memory - it isn't saved or sent anywhere else, and you log in again next visit.")
         use_bal = st.toggle("Use broker balance as trading capital", value=True, disabled=not conn)
     if conn and use_bal:
         st.session_state.capital_input = int(min(100_000_000, max(500, conn["amt"])))
