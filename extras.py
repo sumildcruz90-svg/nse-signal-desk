@@ -10,10 +10,12 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import pandas as pd
 
@@ -433,3 +435,190 @@ def telegram_send(token: str, chat_id: str, text: str) -> bool:
         except Exception:
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# 7. LOGIN (Supabase Auth: email link or GitHub, PKCE flow) + PER-USER PORTFOLIO
+# ---------------------------------------------------------------------------
+APP_URL = "https://nse-signal-desk.streamlit.app/"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class AuthError(Exception):
+    pass
+
+
+def _auth_post(path, body, token=None, url=SUPABASE_URL, key=SUPABASE_KEY):
+    if requests is None:
+        raise AuthError("The requests package is missing.")
+    h = {"apikey": key, "Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    try:
+        r = requests.post(f"{url}/auth/v1/{path}", json=body, headers=h, timeout=15)
+    except Exception as e:
+        raise AuthError(f"Could not reach the login server ({type(e).__name__}).")
+    j = _json(r)
+    if r.status_code >= 300:
+        msg = (j.get("msg") or j.get("error_description") or j.get("message") or j.get("error")
+               if isinstance(j, dict) else None) or f"HTTP {r.status_code}"
+        if r.status_code == 429:
+            msg = "Too many login emails were sent recently - wait a few minutes, or log in with GitHub."
+        raise AuthError(str(msg))
+    return j
+
+
+def pkce_pair() -> tuple[str, str]:
+    """(code_verifier, code_challenge) for the PKCE login flow."""
+    v = secrets.token_urlsafe(48)
+    c = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+    return v, c
+
+
+def github_login_url(challenge: str, redirect: str, url=SUPABASE_URL) -> str:
+    return f"{url}/auth/v1/authorize?" + urlencode({"provider": "github", "redirect_to": redirect,
+                                                    "code_challenge": challenge, "code_challenge_method": "s256"})
+
+
+def email_login(email: str, challenge: str, redirect: str):
+    """Send a one-click login link to this email (creates the account on first use)."""
+    email = (email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        raise AuthError("Enter a valid email address.")
+    _auth_post(f"otp?redirect_to={quote(redirect, safe='')}",
+               {"email": email, "create_user": True, "code_challenge": challenge, "code_challenge_method": "s256"})
+
+
+def _session(j) -> dict:
+    if not isinstance(j, dict) or not j.get("access_token"):
+        raise AuthError("Login failed - try again.")
+    u = j.get("user") or {}
+    meta = u.get("user_metadata") or {}
+    return {"access_token": j["access_token"], "refresh_token": j.get("refresh_token"),
+            "expires_at": time.time() + float(j.get("expires_in") or 3600),
+            "user_id": u.get("id"), "email": u.get("email") or meta.get("email") or "",
+            "name": meta.get("user_name") or meta.get("full_name") or meta.get("name") or ""}
+
+
+def exchange_code(code: str, verifier: str) -> dict:
+    return _session(_auth_post("token?grant_type=pkce", {"auth_code": code, "code_verifier": verifier}))
+
+
+def refresh_session(refresh_token: str) -> dict:
+    return _session(_auth_post("token?grant_type=refresh_token", {"refresh_token": refresh_token}))
+
+
+def sign_out(access_token: str):
+    try:
+        _auth_post("logout", {}, token=access_token)
+    except AuthError:
+        pass
+
+
+def _rest_headers(sess, key=SUPABASE_KEY):
+    return {"apikey": key, "Authorization": f"Bearer {sess['access_token']}", "Content-Type": "application/json"}
+
+
+def load_portfolio(sess, url=SUPABASE_URL) -> dict | None:
+    """This user's saved data (only their own row is readable), or None for a new account."""
+    try:
+        r = requests.get(f"{url}/rest/v1/portfolios?select=data,updated_at&user_id=eq.{sess['user_id']}",
+                         headers=_rest_headers(sess), timeout=15)
+    except Exception as e:
+        raise SyncError(f"Could not reach the save server ({type(e).__name__}).")
+    if r.status_code != 200:
+        raise SyncError(f"Could not load your portfolio (HTTP {r.status_code}).")
+    rows = _json(r)
+    return rows[0]["data"] if rows else None
+
+
+def save_portfolio(sess, data: dict, url=SUPABASE_URL):
+    try:
+        r = requests.post(f"{url}/rest/v1/portfolios", timeout=15,
+                          headers={**_rest_headers(sess), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                          data=json.dumps({"user_id": sess["user_id"], "data": data,
+                                           "updated_at": datetime.now(timezone.utc).isoformat()}, default=str))
+    except Exception as e:
+        raise SyncError(f"Could not reach the save server ({type(e).__name__}).")
+    if r.status_code not in (200, 201, 204):
+        raise SyncError(f"Save failed (HTTP {r.status_code}).")
+
+
+# ---------------------------------------------------------------------------
+# 8. EXCHANGE HOLIDAYS (weekday closures)
+# ---------------------------------------------------------------------------
+# NSE 2026: exchange circular NSE/FAOP/71777 + the 15 Jan election holiday. NSE 2027: TENTATIVE (the exchange
+# had not published it in Dec 2026) - replace with the official circular when it is out.
+# NYSE 2026-2027: NYSE holiday calendar.
+HOLIDAYS = {
+    "india": {date(2026, 1, 15), date(2026, 1, 26), date(2026, 3, 3), date(2026, 3, 26), date(2026, 3, 31),
+              date(2026, 4, 3), date(2026, 4, 14), date(2026, 5, 1), date(2026, 5, 28), date(2026, 6, 26),
+              date(2026, 9, 14), date(2026, 10, 2), date(2026, 10, 20), date(2026, 11, 10), date(2026, 11, 24),
+              date(2026, 12, 25),
+              date(2027, 1, 26), date(2027, 3, 10), date(2027, 3, 22), date(2027, 3, 26), date(2027, 4, 15),
+              date(2027, 4, 19), date(2027, 5, 17), date(2027, 6, 16), date(2027, 10, 29)},
+    "us": {date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3), date(2026, 5, 25),
+           date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7), date(2026, 11, 26), date(2026, 12, 25),
+           date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15), date(2027, 3, 26), date(2027, 5, 31),
+           date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6), date(2027, 11, 25), date(2027, 12, 24)},
+}
+HOLIDAY_REGION = {"india": "india", "etf": "india", "foreign": "us"}
+
+
+def is_holiday(market: str, d) -> bool:
+    reg = HOLIDAY_REGION.get(market)
+    return bool(reg) and d in HOLIDAYS[reg]
+
+
+# ---------------------------------------------------------------------------
+# 9. LIVE TRACK RECORD (signals recorded when they happen, scored afterwards)
+# ---------------------------------------------------------------------------
+TRACK_DAYS = 20          # a recorded signal is closed after 20 trading days if neither stop nor target was hit
+
+
+def track_add(track: list, mkt: str, r) -> bool:
+    key = f"{mkt}|{r.symbol}|{r.asof}"
+    if any(t.get("key") == key for t in track):
+        return False
+    track.append({"key": key, "market": mkt, "symbol": r.symbol, "signal": r.signal, "score": round(r.score),
+                  "date": str(r.asof), "entry": float(r.price), "stop": float(r.stop), "target": float(r.target1),
+                  "status": "open", "exit_date": None, "exit": None, "ret": 0.0, "days": 0})
+    return True
+
+
+def track_update(track: list, mkt: str, ind: dict):
+    """Score open signals of this market on the daily bars after the signal day.
+    Stop is checked before target inside a day (the cautious assumption)."""
+    for t in track:
+        if t["market"] != mkt or t["status"] != "open" or t["symbol"] not in ind:
+            continue
+        df = ind[t["symbol"]]
+        after = df[df.index.date > date.fromisoformat(t["date"])].iloc[:TRACK_DAYS]
+        t["days"] = len(after)
+        for ts, b in after.iterrows():
+            if b["Low"] <= t["stop"]:
+                px = min(t["stop"], float(b["Open"]))
+                t.update(status="stop", exit=px, exit_date=str(ts.date()))
+                break
+            if b["High"] >= t["target"]:
+                px = max(t["target"], float(b["Open"]))
+                t.update(status="target", exit=px, exit_date=str(ts.date()))
+                break
+        else:
+            last = after.iloc[-1] if len(after) else None
+            if last is not None and len(after) >= TRACK_DAYS:
+                t.update(status="timeout", exit=float(last["Close"]), exit_date=str(last.name.date()))
+            elif last is not None:
+                t["exit"] = float(df["Close"].iloc[-1])
+        if t.get("exit"):
+            t["ret"] = round((t["exit"] / t["entry"] - 1) * 100, 2)
+
+
+def track_summary(track: list, market: str | None = None) -> dict:
+    rows = [t for t in track if market is None or t["market"] == market]
+    closed = [t for t in rows if t["status"] != "open"]
+    wins = [t for t in closed if t["ret"] > 0]
+    return {"signals": len(rows), "closed": len(closed), "open": len(rows) - len(closed),
+            "win_rate": len(wins) / len(closed) if closed else None,
+            "avg_ret": sum(t["ret"] for t in closed) / len(closed) if closed else None,
+            "target": sum(t["status"] == "target" for t in closed), "stop": sum(t["status"] == "stop" for t in closed)}
