@@ -8,6 +8,7 @@ on:
     - cron: "*/30 3-10 * * 1-5"   # Indian stocks + ETFs: every 30 min, ~9 AM-4:30 PM IST, Mon-Fri
     - cron: "15 14-21 * * 1-5"    # Foreign stocks: hourly in New York trading hours
     - cron: "45 */2 * * *"        # Crypto + memecoins: every 2 hours, every day
+    - cron: "40 10 * * 1-5"       # Daily summary at 4:10 PM IST, Mon-Fri
   workflow_dispatch:
     inputs:
       markets:
@@ -18,6 +19,10 @@ on:
         description: "Send a message even if nothing is new"
         type: boolean
         default: true
+      summary:
+        description: "Send the daily summary instead"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,9 +41,9 @@ jobs:
       - name: Skip (no Telegram secrets yet)
         if: env.HAS_TOKEN != 'true'
         run: echo "Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID repository secrets to turn alerts on."
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         if: env.HAS_TOKEN == 'true'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: env.HAS_TOKEN == 'true'
         with:
           python-version: "3.12"
@@ -49,7 +54,7 @@ jobs:
           mkdir -p .alert_cache
       - name: Restore alert memory
         if: env.HAS_TOKEN == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .alert_cache
           key: alert-state-${{ github.run_id }}
@@ -64,10 +69,11 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           MARKETS: ${{ github.event.inputs.markets }}
           TEST: ${{ github.event.inputs.test }}
+          SUMMARY: ${{ github.event.inputs.summary }}
         run: python alerts.py
       - name: Save alert memory
         if: always() && env.HAS_TOKEN == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .alert_cache
           key: alert-state-${{ github.run_id }}
