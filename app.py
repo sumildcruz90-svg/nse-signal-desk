@@ -15,6 +15,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import engine as E
+import extras as X
 
 st.set_page_config(page_title="Signal Desk", page_icon="📈", layout="wide")
 
@@ -78,61 +79,166 @@ def _secret(name, default=None):
 
 UPSTOX_CFG = {"key": _secret("UPSTOX_API_KEY"), "secret": _secret("UPSTOX_API_SECRET"),
               "redirect": _secret("UPSTOX_REDIRECT_URI", "https://nse-signal-desk.streamlit.app")}
-st.session_state.setdefault("broker_conn", None)
-st.session_state.setdefault("broker_err", None)
+GRP = X.BROKER_GROUP[mkt]                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
+st.session_state.setdefault("conns", {})  # one read-only connection per broker group, kept in this session only
+st.session_state.setdefault("broker_errs", {})
 st.session_state.setdefault("capital_input", 500_000)
 
 
-def broker_connect(broker, token):
+@st.cache_data(ttl=270, show_spinner=False)
+def c_fx():
+    return E.fetch_usdinr()
+
+
+def broker_connect(grp, broker, creds):
     try:
-        amt, _ = E.broker_funds(broker, token)
-        st.session_state.broker_conn = {"broker": broker, "token": token.strip() if isinstance(token, str) else token,
-                                        "amt": amt, "ts": time.time()}
-        st.session_state.broker_err = None
+        amt, _ = X.funds(broker, creds, c_fx() if grp != "in" else None)
+        st.session_state.conns[grp] = {"broker": broker, "creds": creds, "amt": amt, "ts": time.time()}
+        st.session_state.broker_errs[grp] = None
+        return True
     except E.BrokerError as e:
-        st.session_state.broker_err = str(e)
+        st.session_state.broker_errs[grp] = str(e)
+        return False
 
 
-def angel_connect():
-    """Angel One: log in with API key + client ID + MPIN + 6-digit code, then read the balance."""
-    try:
-        sess = E.angel_login(st.session_state.get("angel_key"), st.session_state.get("angel_client"),
-                             st.session_state.get("angel_mpin"), st.session_state.get("angel_totp"))
-        broker_connect("Angel One", sess)
-    except E.BrokerError as e:
-        st.session_state.broker_err = str(e)
-    # never keep the MPIN or the one-time code around after trying
-    st.session_state.angel_mpin = ""
-    st.session_state.angel_totp = ""
+def form_connect(grp, broker):
+    """Connect button: read the typed fields, connect, then blank the secret fields (the login stays in memory)."""
+    spec = X.BROKERS[grp][broker]
+    if spec == "angel":
+        try:
+            sess = E.angel_login(st.session_state.get("angel_key"), st.session_state.get("angel_client"),
+                                 st.session_state.get("angel_mpin"), st.session_state.get("angel_totp"))
+            broker_connect(grp, broker, {"session": sess})
+        except E.BrokerError as e:
+            st.session_state.broker_errs[grp] = str(e)
+        st.session_state.angel_mpin = ""      # never keep the MPIN or the one-time code
+        st.session_state.angel_totp = ""
+        return
+    creds = {k: st.session_state.get(f"bk_{grp}_{broker}_{k}", "") for k, *_ in spec}
+    if broker == "Alpaca":
+        creds["paper"] = st.session_state.get("bk_us_paper", True)
+    if broker_connect(grp, broker, creds):
+        for k, _l, secret, _h in spec:
+            if secret:
+                st.session_state[f"bk_{grp}_{broker}_{k}"] = ""
 
 
-def broker_disconnect():
-    st.session_state.broker_conn = None
-    st.session_state.broker_token = ""
-    for k in ("angel_mpin", "angel_totp"):
-        st.session_state[k] = ""
-    st.session_state.broker_err = None
+def broker_disconnect(grp):
+    st.session_state.conns.pop(grp, None)
+    st.session_state.broker_errs[grp] = None
+    for k in [k for k in st.session_state if str(k).startswith(f"bk_{grp}_")] + ["angel_mpin", "angel_totp"]:
+        if isinstance(st.session_state.get(k), str):
+            st.session_state[k] = ""
 
 
 # Upstox sends you back here with ?code=... after you log in
 if "code" in st.query_params and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
     try:
         tok = E.upstox_exchange_code(st.query_params["code"], UPSTOX_CFG["key"], UPSTOX_CFG["secret"], UPSTOX_CFG["redirect"])
-        st.session_state.broker_name = "Upstox"
-        broker_connect("Upstox", tok)
+        st.session_state.broker_name_in = "Upstox"
+        broker_connect("in", "Upstox", {"token": tok})
     except E.BrokerError as e:
-        st.session_state.broker_err = str(e)
+        st.session_state.broker_errs["in"] = str(e)
     st.query_params.clear()
 
 # re-read the balance every 5 minutes while connected
-_bc = st.session_state.broker_conn
+_bc = st.session_state.conns.get(GRP)
 if _bc and time.time() - _bc["ts"] > 300:
     try:
-        _bc["amt"], _ = E.broker_funds(_bc["broker"], _bc["token"])
-        st.session_state.broker_err = None
+        _bc["amt"], _ = X.funds(_bc["broker"], _bc["creds"], c_fx() if GRP != "in" else None)
+        st.session_state.broker_errs[GRP] = None
     except E.BrokerError as e:
-        st.session_state.broker_err = f"Balance not refreshed: {e}"
+        st.session_state.broker_errs[GRP] = f"Balance not refreshed: {e}"
     _bc["ts"] = time.time()
+
+# ---------------------------------------------------------------- cloud save + watchlist state
+st.session_state.setdefault("watch", {})      # market -> [symbols]
+st.session_state.setdefault("searched", {})   # market -> [symbols looked up with search]
+st.session_state.setdefault("sync_code", None)
+st.session_state.setdefault("sync_msg", None)
+
+
+def cloud_payload():
+    books = dict(st.session_state.get("books", {}))
+    if st.session_state.get("book_mkt") and "hold" in st.session_state:
+        books[st.session_state.book_mkt] = {"hold": st.session_state.hold, "closed": st.session_state.get("closed", [])}
+    return {"v": 1, "books": {m: X.book_to_json(b["hold"], b.get("closed", [])) for m, b in books.items()},
+            "watch": st.session_state.watch}
+
+
+def persist():
+    """Save everything online (encrypted) when auto-save is on."""
+    code = st.session_state.sync_code
+    if not code:
+        return
+    try:
+        X.cloud_save(code, cloud_payload())
+        st.session_state.sync_msg = ("ok", f"Saved online at {datetime.now(E.IST).strftime('%I:%M %p')}")
+    except Exception as e:
+        st.session_state.sync_msg = ("err", f"Online save failed: {e}")
+
+
+def sync_load():
+    code = (st.session_state.get("sync_code_in") or "").strip()
+    bad = X.check_code(code)
+    if bad:
+        st.session_state.sync_msg = ("err", bad)
+        return
+    try:
+        data = X.cloud_load(code)
+    except Exception as e:
+        st.session_state.sync_msg = ("err", str(e))
+        return
+    st.session_state.sync_code = code
+    st.session_state.sync_code_in = ""
+    if data is None:          # new code: start saving what is on screen now
+        persist()
+        st.session_state.sync_msg = ("ok", "New sync code - your portfolio is now saved online and will auto-save.")
+        return
+    st.session_state.books = {}
+    for m, b in (data.get("books") or {}).items():
+        h, c = X.book_from_json(b)
+        st.session_state.books[m] = {"hold": h, "closed": c, "last_exit": None}
+    st.session_state.watch = {m: list(v) for m, v in (data.get("watch") or {}).items()}
+    st.session_state.book_mkt = None   # reload this market's book from what was saved
+    st.session_state.sync_msg = ("ok", "Loaded your saved portfolio. Changes now auto-save.")
+
+
+def sync_off():
+    st.session_state.sync_code = None
+    st.session_state.sync_msg = ("ok", "Auto-save is off for this visit. Your saved data stays online.")
+
+
+def watch_toggle(sym):
+    w = st.session_state.watch.setdefault(mkt, [])
+    if sym in w:
+        w.remove(sym)
+    else:
+        w.append(sym)
+    persist()
+
+
+def norm_symbol(q):
+    """What a person types → the symbol this market uses."""
+    s = str(q or "").strip().upper().replace(" ", "")
+    if not s:
+        return ""
+    if mkt in ("india", "etf"):
+        s = s.removesuffix(".NS").removesuffix(".BO")
+    elif M["kind"] == "crypto" and not s.endswith("-USD"):
+        s = s.removesuffix("USDT").removesuffix("INR") + "-USD"
+    return s
+
+
+def do_search():
+    s = norm_symbol(st.session_state.get(f"search_{mkt}"))
+    if not s:
+        return
+    lst = st.session_state.searched.setdefault(mkt, [])
+    if s not in lst:
+        lst.append(s)
+    st.session_state[f"pick_{mkt}"] = s
+    st.session_state[f"search_{mkt}"] = ""
 
 with st.sidebar:
     st.header("⚙️ Settings")
@@ -149,13 +255,17 @@ with st.sidebar:
                    help=None if M["fund"] else "ETFs and coins have no company fundamentals, so this is not used here.")
     wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
     st.subheader("Risk settings")
-    conn = st.session_state.broker_conn
-    with st.expander("🔗 Connect Groww / Upstox / Angel One" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
-        broker = st.selectbox("Broker", ["Groww", "Upstox", "Angel One"], key="broker_name")
+    conn = st.session_state.conns.get(GRP)
+    names = list(X.BROKERS[GRP])
+    with st.expander(f"🔗 Connect your {X.GROUP_LABEL[GRP]}" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
+        st.caption(" / ".join(names) + (" - used for Indian stocks and ETFs" if GRP == "in" else
+                                        " - used for crypto and memecoins" if GRP == "cx" else " - used for foreign stocks"))
+        broker = st.selectbox("Broker", names, key=f"broker_name_{GRP}")
+        spec = X.BROKERS[GRP][broker]
         if broker == "Upstox" and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
             st.link_button("Log in with Upstox", E.upstox_login_url(UPSTOX_CFG["key"], UPSTOX_CFG["redirect"]), width="stretch")
             st.caption("…or paste a token below.")
-        if broker == "Angel One":
+        if spec == "angel":
             st.text_input("SmartAPI key", type="password", key="angel_key",
                           help="Create a free app at smartapi.angelone.in to get an API key.")
             st.text_input("Client ID", key="angel_client", help="Your Angel One client code, e.g. A123456")
@@ -163,25 +273,26 @@ with st.sidebar:
             st.text_input("6-digit authenticator code", key="angel_totp", max_chars=6,
                           help="The current code from your authenticator app (set up once at smartapi.angelone.in/enable-totp).")
         else:
-            st.text_input("Access token", type="password", key="broker_token",
-                          help=("Groww app/website → Trading APIs → generate an access token (expires 6 AM daily)."
-                                if broker == "Groww" else
-                                "Upstox developer app → generate an access token (valid for one day)."))
+            for k, label, secret, hlp in spec:
+                st.text_input(label, type="password" if secret else "default", key=f"bk_{GRP}_{broker}_{k}", help=hlp)
+            if broker == "Alpaca":
+                st.toggle("Paper trading account", value=True, key="bk_us_paper",
+                          help="Paper keys and live keys are different - switch this off for live keys.")
+        if GRP in X.BROKER_NOTES:
+            st.caption(X.BROKER_NOTES[GRP])
         k1, k2 = st.columns(2)
-        k1.button("Connect", width="stretch", type="primary",
-                  on_click=angel_connect if broker == "Angel One" else
-                  (lambda: broker_connect(st.session_state.broker_name, st.session_state.broker_token)))
+        k1.button("Connect", width="stretch", type="primary", on_click=form_connect, args=(GRP, broker))
         if conn:
-            k2.button("Disconnect", width="stretch", on_click=broker_disconnect)
-        if conn:
+            k2.button("Disconnect", width="stretch", on_click=broker_disconnect, args=(GRP,))
             st.success(f"{conn['broker']}: ₹{E.px(conn['amt'])} available to trade "
                        f"(checked {datetime.fromtimestamp(conn['ts'], E.IST).strftime('%I:%M %p')})")
         if conn and conn["broker"] == "Angel One":
             st.caption("Angel One's 'available cash' can include margin, so it may be a little more than your own cash.")
-        if st.session_state.broker_err:
-            st.error(st.session_state.broker_err)
-        st.caption("Read-only: the app only reads your balance and never places orders. Your login stays in this "
-                   "browser session's memory - it isn't saved or sent anywhere else, and you log in again next visit.")
+        if st.session_state.broker_errs.get(GRP):
+            st.error(st.session_state.broker_errs[GRP])
+        st.caption("Read-only: the app only reads your balance and never places orders. Keys stay in this browser "
+                   "session's memory - they aren't saved or sent anywhere except your broker, and the boxes are "
+                   "cleared after connecting. Never paste keys into a chat or into GitHub.")
         use_bal = st.toggle("Use broker balance as trading capital", value=True, disabled=not conn)
     if conn and use_bal:
         st.session_state.capital_input = int(min(100_000_000, max(500, conn["amt"])))
@@ -201,6 +312,35 @@ with st.sidebar:
     if st.button("🔄 Refresh all data", width="stretch"):
         st.cache_data.clear()
         st.rerun()
+
+    with st.expander("☁️ Save portfolio online" + (" · auto-save on ✅" if st.session_state.sync_code else "")):
+        if st.session_state.sync_code:
+            st.write("Your holdings, closed trades and watchlists (all markets) save online after every change.")
+            st.button("Turn off auto-save", on_click=sync_off, width="stretch")
+        else:
+            st.text_input("Sync code", type="password", key="sync_code_in", placeholder="e.g. mango-river-tiger-42",
+                          help="Make up a private phrase (10+ characters). The same code on another phone or computer "
+                               "loads the same portfolio. A new code starts a new save.")
+            st.button("Load / start saving", on_click=sync_load, type="primary", width="stretch")
+            st.caption("Your data is encrypted with this code before it leaves the page - nobody can read it "
+                       "without the code, and **a lost code can't be recovered**. Write it down.")
+        if st.session_state.sync_msg:
+            kind, text = st.session_state.sync_msg
+            (st.success if kind == "ok" else st.error)(text)
+
+    with st.expander("📲 Phone alerts (Telegram)"):
+        st.markdown(
+            "Get a Telegram message when a stock **turns bullish today** or one of your holdings hits its "
+            "**stop-loss / take-profit / exit signal** - even with this page closed. It runs on GitHub every 30 min "
+            "in market hours (crypto every 2 h).\n\n"
+            "1. In Telegram, chat with **@BotFather** → `/newbot` → copy the bot token.\n"
+            "2. Send your new bot any message, then open `api.telegram.org/bot<TOKEN>/getUpdates` "
+            "and copy the `chat` → `id` number.\n"
+            "3. GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**: add "
+            "`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. For holding alerts also add `SYNC_CODE` "
+            "(your sync code above).\n"
+            "4. **Actions** tab → *Telegram alerts* → **Run workflow** to test.\n\n"
+            "Never paste the bot token into a chat or into a file in the repo - only into GitHub secrets.")
     st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
                + ", ".join(E.FEEDS_BY_MARKET[M["news"]]) + ", Google News.")
 
@@ -222,11 +362,6 @@ def market_open(now=None):
     tz, start, end = M["hours"]
     now = (now or datetime.now(E.IST)).astimezone(ZoneInfo(tz))
     return now.weekday() < 5 and dtime(*start) <= now.time() <= dtime(*end)
-
-
-@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
-def c_fx():
-    return E.fetch_usdinr()
 
 
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False)
@@ -258,6 +393,33 @@ def c_index(bench, vix):
 @st.cache_data(ttl=1800, show_spinner=False)
 def c_stock_news(sym, name, kind="stock"):
     return E.fetch_stock_news(sym, name, kind)
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
+def c_extra_prices(symbols, suffix=".NS", usd=False):
+    """Prices for searched / watchlist symbols (same 2-year daily data as the main list)."""
+    p = E.fetch_prices(list(symbols), suffix=suffix)
+    if not usd:
+        return p
+    fx_ = c_fx()
+    return E.to_inr(p, fx_) if fx_ else {}
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_earnings(symbols, suffix=".NS"):
+    return X.fetch_earnings(list(symbols), suffix)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def c_intraday(ticker, interval, usd=False):
+    d = X.fetch_intraday(ticker, interval)
+    if d is not None and usd:
+        fx_ = c_fx()
+        if not fx_:
+            return None
+        d = d.copy()
+        d[["Open", "High", "Low", "Close", "EMA20", "VWAP"]] = d[["Open", "High", "Low", "Close", "EMA20", "VWAP"]] * fx_
+    return d
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -314,6 +476,36 @@ results, ind = E.analyse(uni, prices, funds, news, nifty, regime, (wt, wf, wn),
                          use_fund=M["fund"], bench_name=BENCH_NAME)
 by_sym = {r.symbol: r for r in results}
 df = E.results_frame(results)
+
+# ---- watchlist + searched symbols that aren't in this market's list: download and score them too
+UNI_SYMS = set(uni["symbol"])
+extra_syms = [s for s in dict.fromkeys(st.session_state.watch.get(mkt, []) + st.session_state.searched.get(mkt, []))
+              if s not in by_sym]
+not_found = []
+if extra_syms and not demo:
+    xp = c_extra_prices(tuple(extra_syms), M["suffix"], M["usd"])
+    xf = c_funds(tuple(sorted(xp)), M["suffix"]) if (M["fund"] and xp) else {}
+    xu = pd.DataFrame([{"symbol": s, "name": (xf.get(s, {}).get("shortName") or s), "sector": "Unknown"} for s in xp],
+                      columns=["symbol", "name", "sector"])
+    if xp:
+        xres, xind = E.analyse(xu, xp, {**funds, **xf}, news, nifty, regime, (wt, wf, wn),
+                               use_fund=M["fund"], bench_name=BENCH_NAME)
+        for r in xres:
+            by_sym[r.symbol] = r
+        ind.update(xind)
+        funds = {**funds, **xf}
+    not_found = [s for s in extra_syms if s not in by_sym]
+for s in not_found:                        # searched symbols that don't exist: forget them
+    if s in st.session_state.searched.get(mkt, []):
+        st.session_state.searched[mkt].remove(s)
+
+# ---- results-day dates for stocks you might buy or already own
+earn = {}
+if M["kind"] == "stock" and not demo:
+    _cand = [r.symbol for r in results if r.signal in ("STRONG BUY", "BUY")][:30]
+    _cand += [str(x).strip().upper() for x in st.session_state.get("hold", pd.DataFrame(columns=["Symbol"]))["Symbol"].dropna()]
+    _cand += st.session_state.watch.get(mkt, []) + st.session_state.searched.get(mkt, [])
+    earn = c_earnings(tuple(sorted(set(s for s in _cand if s in by_sym))), M["suffix"])
 risk_amt = capital * risk_pct / 100
 
 
@@ -340,7 +532,12 @@ def card(r):
 <span class='small'>{since_text(r)}</span><br>
 <span class='small'>LTP</span> ₹{E.px(r.price)} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
 🟢 {r.entry}<br>🔴 Stop-loss ₹{E.px(r.stop)} &nbsp; 🎯 ₹{E.px(r.target1)} / ₹{E.px(r.target2)}<br>
-<span class='small'>{qty_text(r)}</span></div>"""
+<span class='small'>{qty_text(r)}</span>{earn_html(r.symbol)}</div>"""
+
+
+def earn_html(sym):
+    n = X.earnings_note(earn.get(sym))
+    return f"<br><span class='small' style='color:#d35400'>{n}</span>" if n else ""
 
 
 def qty_text(r):
@@ -394,17 +591,19 @@ for n_ in regime.get("notes", []):
     st.info(n_)
 
 # ---------------------------------------------------------------- portfolio state (shared by Signals and My portfolio)
-HCOLS = ["Symbol", "Buy price", "Qty", "Stop loss", "Take profit"]
+HCOLS = ["Symbol", "Buy price", "Qty", "Stop loss", "Take profit", "Buy date"]
 
 
 def norm_hold(dfh):
-    """Make sure holdings have every column (older CSVs have no stop-loss / take-profit)."""
+    """Make sure holdings have every column (older CSVs have no stop-loss / take-profit / buy date)."""
     dfh = dfh.copy()
     for c in HCOLS:
         if c not in dfh.columns:
             dfh[c] = np.nan
-    for c in HCOLS[1:]:
+    for c in HCOLS[1:5]:
         dfh[c] = pd.to_numeric(dfh[c], errors="coerce")
+    dfh["Buy date"] = pd.to_datetime(dfh["Buy date"], errors="coerce").dt.normalize()
+    dfh["Symbol"] = dfh["Symbol"].astype(object)
     return dfh[HCOLS]
 
 
@@ -441,6 +640,11 @@ def set_holdings(dfh):
         st.session_state.hold.to_csv(HOLD_FILE, index=False)
     except Exception:
         pass
+    persist()
+
+
+def today_ts():
+    return pd.Timestamp(datetime.now(E.IST).date())
 
 
 def cash_left(dfh=None):
@@ -464,8 +668,9 @@ def buy_plan(r, cash):
 
 def buy_now(r, q, tp, base=None):
     base = st.session_state.hold if base is None else base
-    row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
-                        "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
+    row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [float(r.price) if SMALL else round(float(r.price), 2)], "Qty": [q],
+                        "Stop loss": [float(r.stop) if SMALL else round(float(r.stop), 2)],
+                        "Take profit": [float(tp) if SMALL else round(float(tp), 2)], "Buy date": [today_ts()]})
     set_holdings(pd.concat([base.dropna(how="all"), row], ignore_index=True))
     st.toast(f"Added {fq(q)} {r.symbol} @ ₹{E.px(r.price)} · stop ₹{E.px(r.stop)} · take-profit ₹{E.px(tp)}. "
              "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
@@ -484,7 +689,8 @@ def buy_button(r, where):
     if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
                  type="primary", width="stretch",
                  help=f"Adds {fq(q)} to My portfolio with stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. "
-                      "It does not place an order at your broker."):
+                      "It does not place an order at your broker." + (" " + X.earnings_note(earn.get(r.symbol))
+                                                                       if X.earnings_note(earn.get(r.symbol)) else "")):
         buy_now(r, q, tp)
         st.rerun()
 
@@ -498,6 +704,24 @@ with tab1:
     day = asof.strftime('%d %b') if asof else "today"
     fresh_buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and r.fresh and ok(r)]
     fresh_exits = [r for r in results if r.signal == "SELL / EXIT" and r.fresh]
+
+    wl = st.session_state.watch.get(mkt, [])
+    if wl:
+        st.subheader(f"⭐ Your watchlist ({len(wl)})")
+        cols = st.columns(3)
+        for i, s in enumerate(wl):
+            with cols[i % 3]:
+                r = by_sym.get(s)
+                if r is None:
+                    st.markdown(f"<div class='card'><b>{s}</b><br><span class='small'>No price data right now"
+                                f"{' (demo mode only has sample symbols)' if demo else ''}.</span></div>", unsafe_allow_html=True)
+                else:
+                    st.markdown(card(r), unsafe_allow_html=True)
+                    if r.signal in ("STRONG BUY", "BUY"):
+                        buy_button(r, "watch")
+                st.button("Remove ☆", key=f"unwatch_{s}", on_click=watch_toggle, args=(s,), width="stretch")
+        st.divider()
+
     st.subheader(f"🆕 Turned bullish today ({day})")
     if fresh_buys:
         cols = st.columns(3)
@@ -554,11 +778,38 @@ with tab1:
 
 # ---------------------------------------------------------------- tab 2: stock
 with tab2:
-    opts = [r.symbol for r in results]
-    pick = st.selectbox("Choose a stock", opts, format_func=lambda s: f"{s} - {by_sym[s].name} ({by_sym[s].signal})")
+    hint = {"india": "any NSE symbol, e.g. IRCTC, ZOMATO", "etf": "any NSE ETF symbol, e.g. GOLDBEES",
+            "foreign": "any US ticker, e.g. AAPL, RIVN", "crypto": "any coin, e.g. BTC, SOL, or a Yahoo ticker",
+            "meme": "any coin, e.g. DOGE, or a Yahoo ticker like PEPE24478-USD"}[mkt]
+    s1, s2 = st.columns([4, 1])
+    s1.text_input("Search any symbol", key=f"search_{mkt}", placeholder=hint, label_visibility="collapsed",
+                  on_change=do_search)
+    s2.button("🔎 Analyse", on_click=do_search, width="stretch")
+    if not_found:
+        st.error(f"No price data for {', '.join(not_found)} on Yahoo Finance. Check the symbol "
+                 f"(it needs about 3 months of trading history).")
+    if demo and st.session_state.searched.get(mkt):
+        st.info("Search needs live data - switch off Demo mode.")
+    xtra = [s for s in dict.fromkeys(st.session_state.watch.get(mkt, []) + st.session_state.searched.get(mkt, []))
+            if s in by_sym and s not in UNI_SYMS]
+    opts = xtra + [r.symbol for r in results]
+    want = st.session_state.get(f"pick_{mkt}")
+    wset = set(st.session_state.watch.get(mkt, []))
+    pick = st.selectbox("Choose a stock", opts, index=opts.index(want) if want in opts else 0,
+                        format_func=lambda s: f"{'⭐ ' if s in wset else ''}"
+                                              f"{s} - {by_sym[s].name} ({by_sym[s].signal})")
     r, d = by_sym[pick], ind[pick].iloc[-250:]
-    st.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
-    st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}</span>", unsafe_allow_html=True)
+    h1, h2 = st.columns([5, 1])
+    h1.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
+    inw = pick in st.session_state.watch.get(mkt, [])
+    h2.button("★ Watching" if inw else "☆ Add to watchlist", on_click=watch_toggle, args=(pick,), width="stretch",
+              help="Remove from watchlist" if inw else "Shows this at the top of Signals"
+                   + (" and saves it online" if st.session_state.sync_code else ""))
+    st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}"
+                + (" · not in this market's list (added by search)" if pick not in UNI_SYMS else "")
+                + "</span>", unsafe_allow_html=True)
+    if X.earnings_note(earn.get(pick)):
+        st.warning(X.earnings_note(earn.get(pick)) + ". A stop-loss can't protect you from a gap on results day.")
     m = st.columns(6)
     m[0].metric("Price", f"₹{E.px(r.price)}", f"{r.chg1d:+.2%}")
     m[1].metric("Overall score", f"{r.score:.0f}/100")
@@ -566,6 +817,38 @@ with tab2:
     m[3].metric("Fundamental", f"{r.fund:.0f}")
     m[4].metric("News", f"{r.news:.0f}", f"{r.news_n} headlines", delta_color="off")
     m[5].metric("Trend", r.trend)
+
+    tf = st.segmented_control("Chart", ["Daily", "15 min", "5 min"], default="Daily", key="chart_tf",
+                              help="15 min = last month, 5 min = last 5 days. Intraday prices are ~15 min delayed for stocks.") or "Daily"
+    if tf != "Daily":
+        iv = {"15 min": "15m", "5 min": "5m"}[tf]
+        di = None if demo else c_intraday(pick + M["suffix"], iv, M["usd"])
+        if di is None or di.empty:
+            st.info("Intraday candles need live data - switch off Demo mode." if demo else
+                    "Yahoo Finance has no intraday candles for this symbol right now.")
+        else:
+            figi = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.03)
+            figi.add_trace(go.Candlestick(x=di.index, open=di["Open"], high=di["High"], low=di["Low"], close=di["Close"],
+                                          name="Price"), 1, 1)
+            figi.add_trace(go.Scatter(x=di.index, y=di["EMA20"], name="EMA20", line=dict(width=1.2, color="#f39c12")), 1, 1)
+            if di["VWAP"].notna().any():
+                figi.add_trace(go.Scatter(x=di.index, y=di["VWAP"], name="VWAP (resets daily)",
+                                          line=dict(width=1.2, color="#8e44ad", dash="dot")), 1, 1)
+            figi.add_hline(y=r.stop, line=dict(color="#c0392b", width=1, dash="dash"),
+                           annotation_text=f"Stop ₹{E.px(r.stop)}", row=1, col=1)
+            figi.add_trace(go.Bar(x=di.index, y=di["Volume"], name="Volume", marker_color="#95a5a6"), 2, 1)
+            figi.update_layout(height=560, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
+                               legend=dict(orientation="h", y=1.02, x=0), dragmode="pan", uirevision=f"{pick}{tf}")
+            if M["hours"] is not None:          # hide nights and weekends (crypto never closes)
+                _, (h0, m0), (h1_, m1) = M["hours"]
+                figi.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]),
+                                               dict(bounds=[h1_ + m1 / 60, h0 + m0 / 60], pattern="hour")])
+            last = di.iloc[-1]
+            st.caption(f"Last {tf} candle {di.index[-1].strftime('%d %b %H:%M')} (exchange time) · ₹{E.px(last['Close'])} · "
+                       f"{'above' if last['Close'] > last['VWAP'] else 'below'} VWAP · " + ZOOM_HINT
+                       if pd.notna(last["VWAP"]) else ZOOM_HINT)
+            st.plotly_chart(figi, width="stretch", config=CHART_CONFIG)
+            st.caption("The BUY / SELL signal and trade plan use daily candles. Use intraday charts only to time your entry.")
 
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.6, 0.2, 0.2], vertical_spacing=0.03)
     fig.add_trace(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name="Price"), 1, 1)
@@ -588,8 +871,9 @@ with tab2:
                       legend=dict(orientation="h", y=1.02, x=0), dragmode="pan",
                       uirevision=pick)  # keeps your zoom when the page auto-refreshes
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-    st.caption(ZOOM_HINT)
-    st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
+    if tf == "Daily":
+        st.caption(ZOOM_HINT)
+        st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
 
     p1, p2 = st.columns([1, 2])
     with p1:
@@ -676,11 +960,14 @@ with tab4:
                                            "Stop loss": st.column_config.NumberColumn(format=PXF, min_value=0.0,
                                                                                        help="Sell if the price falls to this level"),
                                            "Take profit": st.column_config.NumberColumn(format=PXF, min_value=0.0,
-                                                                                         help="Sell (or book profit) when the price reaches this level")})
+                                                                                         help="Sell (or book profit) when the price reaches this level"),
+                                           "Buy date": st.column_config.DateColumn(format="DD MMM YYYY",
+                                                                                   help="Needed for the tax report (short vs long term)")})
     b1, b2 = st.columns(2)
     if b1.button("💾 Save holdings"):
         set_holdings(edited)
-        st.success("Saved for this session - download a copy to keep it.")
+        st.success("Saved online (encrypted)." if st.session_state.sync_code else
+                   "Saved for this visit. To keep it, turn on **☁️ Save portfolio online** in the sidebar or download a copy.")
     b2.download_button("⬇️ Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
 
     rows, missing = [], []
@@ -734,6 +1021,66 @@ with tab4:
              "Stop loss": PXS, "Take profit": PXS}, na_rep="—"),
             hide_index=True, width="stretch")
 
+        soon = [f"{s} ({X.earnings_note(earn.get(s)).split(' - ')[0].replace('📅 Results ', '')})"
+                for s in out["Symbol"] if X.earnings_note(earn.get(s))]
+        if soon:
+            st.warning("📅 Results coming up: " + ", ".join(soon) + ". Prices can gap past your stop-loss on results day - "
+                       "consider booking some profit or reducing size before.")
+
+        # ---- risk overview
+        with st.expander("🛡️ Risk overview", expanded=False):
+            rk = out.copy()
+            rk["Value"] = rk["LTP"] * rk["Qty"]
+            stop_used = pd.to_numeric(rk["Stop loss"], errors="coerce")
+            stop_used = stop_used.where(stop_used.notna(), pd.to_numeric(rk["Trail stop"], errors="coerce"))
+            rk["Stop used"] = stop_used
+            rk["Risk to stop ₹"] = ((rk["LTP"] - stop_used).clip(lower=0) * rk["Qty"]).fillna(rk["Value"])
+            sec_map = {r_.symbol: r_.sector for r_ in by_sym.values()}
+            rk["Sector"] = rk["Symbol"].map(sec_map).fillna("Unknown")
+            tot_val = float(rk["Value"].sum())
+            open_risk = float(rk["Risk to stop ₹"].sum())
+            cash_now = max(0.0, capital - tot_inv)
+            big = rk.loc[rk["Value"].idxmax()] if len(rk) else None
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Holdings value", f"₹{tot_val:,.0f}")
+            q2.metric("Cash (capital − invested)", f"₹{cash_now:,.0f}")
+            q3.metric("Loss if every stop is hit", f"₹{open_risk:,.0f}", f"{open_risk / capital:.1%} of capital",
+                      delta_color="off", help="Sum of (price − stop-loss) × qty. Positions without a stop count in full. "
+                                              "Gaps (e.g. on results day) can make the real loss bigger.")
+            q4.metric("Biggest position", f"{big['Symbol']}" if big is not None else "—",
+                      f"{big['Value'] / tot_val:.0%} of holdings" if big is not None and tot_val else None, delta_color="off")
+            warn = []
+            if capital and open_risk / capital > 0.06:
+                warn.append(f"total risk to your stops is {open_risk / capital:.1%} of capital - many traders keep it under 6%")
+            if big is not None and tot_val and big["Value"] / tot_val > 0.25 and len(rk) > 1:
+                warn.append(f"{big['Symbol']} is {big['Value'] / tot_val:.0%} of your holdings")
+            sec = rk.groupby("Sector")["Value"].sum().sort_values(ascending=False)
+            if len(sec) > 1 and tot_val and sec.iloc[0] / tot_val > 0.4 and sec.index[0] != "Unknown":
+                warn.append(f"{sec.index[0]} is {sec.iloc[0] / tot_val:.0%} of your holdings - one bad sector day hits everything")
+            nostop = rk.loc[rk["Stop loss"].isna(), "Symbol"].tolist()
+            if nostop:
+                warn.append("no stop-loss set for " + ", ".join(nostop) + " (the trailing stop is used here)")
+            for w_ in warn:
+                st.warning("⚠️ " + w_[0].upper() + w_[1:] + ".")
+            if not warn:
+                st.success("No concentration or risk warnings.")
+            if len(sec) and tot_val:
+                fs = go.Figure(go.Bar(x=sec.values / tot_val * 100, y=sec.index, orientation="h", marker_color="#2980b9",
+                                      text=[f"{v / tot_val:.0%}" for v in sec.values], textposition="auto"))
+                fs.update_layout(height=60 + 32 * len(sec), margin=dict(l=10, r=10, t=30, b=10),
+                                 title="Holdings by sector (% of value)", xaxis_title=None, yaxis=dict(autorange="reversed"))
+                st.plotly_chart(fs, width="stretch", config={"displayModeBar": False})
+            st.dataframe(rk[["Symbol", "Sector", "Value", "Stop used", "Risk to stop ₹"]].sort_values("Value", ascending=False),
+                         hide_index=True, width="stretch", column_config={
+                             "Value": st.column_config.NumberColumn(format="₹%.0f"),
+                             "Stop used": st.column_config.NumberColumn(format=PXF),
+                             "Risk to stop ₹": st.column_config.NumberColumn(format="₹%.0f")})
+            others = {m: b for m, b in st.session_state.get("books", {}).items() if m != mkt and len(b["hold"].dropna(how="all"))}
+            if others:
+                st.caption("Other markets you hold (at buy price): " + " · ".join(
+                    f"{E.MARKETS[m]['label']} ₹{float((pd.to_numeric(b['hold']['Buy price'], errors='coerce') * pd.to_numeric(b['hold']['Qty'], errors='coerce')).sum()):,.0f}"
+                    for m, b in others.items()))
+
         # ---- exit buttons (one click, no confirmation; Undo below)
         st.markdown("#### Exit a position")
         st.caption("One click sells the whole position (Book profit sells half) at your stop-loss / take-profit level if it "
@@ -754,8 +1101,10 @@ with tab4:
                 pnl = (px - r["Buy"]) * qty
                 st.session_state.last_exit = {"hold": edited.copy(), "n_closed": len(st.session_state.closed),
                                               "text": f"{fq(qty)} {r['Symbol']} @ ₹{E.px(px)}"}
+                _bd = edited.loc[r["_idx"], "Buy date"] if "Buy date" in edited.columns else None
                 st.session_state.closed.append({
-                    "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": px,
+                    "Symbol": r["Symbol"], "Buy date": pd.Timestamp(_bd).strftime("%d %b %Y") if pd.notna(_bd) else "",
+                    "Qty": qty, "Buy": float(r["Buy"]), "Sell": px,
                     "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
                     "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": str(r["Why"]).split(" · ")[0]})
                 newh = edited.copy()
@@ -793,8 +1142,52 @@ with tab4:
         d1.download_button("⬇️ Download closed trades CSV", cl.to_csv(index=False).encode(), "closed_trades.csv", "text/csv")
         if d2.button("Clear closed trades"):
             st.session_state.closed = []
+            persist()
             st.rerun()
-        st.caption("Closed trades are kept only while this page is open - download the CSV to keep a record.")
+        st.caption("Closed trades are saved online when auto-save is on (sidebar → ☁️ Save portfolio online); "
+                   "otherwise they last only while this page is open - download the CSV to keep a record.")
+
+        # ---- tax report
+        with st.expander("🧾 Tax report (estimate, India)"):
+            cl_dates = pd.to_datetime(cl["Exit date"], errors="coerce", dayfirst=True)
+            fys = sorted({(d.year if d.month >= 4 else d.year - 1) for d in cl_dates.dropna()}, reverse=True)
+            t1, t2 = st.columns(2)
+            fy = t1.selectbox("Tax year (April-March)", fys, format_func=lambda y: f"{y}-{str(y + 1)[-2:]}") if fys else None
+            slab = t2.selectbox("Your income-tax slab rate", [0, 5, 10, 15, 20, 25, 30], index=6,
+                                format_func=lambda v: f"{v}%", help="Used for short-term foreign-stock gains and intraday trades.") / 100
+            in_fy = [t for t, d in zip(st.session_state.closed, cl_dates)
+                     if fy is not None and pd.notna(d) and (d.year if d.month >= 4 else d.year - 1) == fy]
+            cats = dict(zip(uni["symbol"], uni["sector"])) if mkt == "etf" else {}
+            rows_t, summ = X.tax_report(in_fy, mkt, cats, slab)
+            if rows_t.empty:
+                st.write("No closed trades in this tax year.")
+            else:
+                st.metric(f"Estimated tax on {M['label']} trades", f"₹{summ['tax']:,.0f}",
+                          help="Includes 4% cess. Surcharge (high incomes) not included.")
+                st.dataframe(summ["groups"], hide_index=True, width="stretch", column_config={
+                    "Net gain ₹": st.column_config.NumberColumn(format="₹%.0f"),
+                    "Taxable ₹": st.column_config.NumberColumn(format="₹%.0f"),
+                    "Est. tax ₹": st.column_config.NumberColumn(format="₹%.0f")})
+                st.dataframe(rows_t, hide_index=True, width="stretch",
+                             column_config={"Gain ₹": st.column_config.NumberColumn(format="₹%.0f")})
+                st.download_button("⬇️ Download tax report (CSV)", rows_t.to_csv(index=False).encode(),
+                                   f"tax_{mkt}_{fy}.csv", "text/csv")
+                if (rows_t["Days held"].isna()).any():
+                    st.warning("Some trades have no buy date - add the **Buy date** in your holdings before selling "
+                               "so the app can tell short-term from long-term.")
+            st.caption({
+                "crypto": "Crypto (VDA): flat 30% + 4% cess on each profitable sale; losses can't be set off against "
+                          "anything, and exchanges deduct 1% TDS on sales, which you claim back in your return.",
+                "meme": "Crypto (VDA): flat 30% + 4% cess on each profitable sale; losses can't be set off against "
+                        "anything, and exchanges deduct 1% TDS on sales, which you claim back in your return.",
+                "foreign": "Foreign shares: held over 24 months → 12.5% (no ₹1.25 lakh exemption); otherwise added to your "
+                           "income at your slab rate. You must also report foreign holdings in Schedule FA.",
+            }.get(mkt, "Listed shares and equity ETFs: sold within 12 months → 20%; after 12 months → 12.5% on gains "
+                       "above ₹1.25 lakh a year (the exemption is shared across all your equity gains). Same-day buy and "
+                       "sell is speculative business income at your slab rate. Gold, international and debt ETFs follow "
+                       "the 24-month rule.")
+                       + " Losses here are netted within each group only. **Estimate for planning - not tax advice;** "
+                         "confirm with a CA or your broker's tax P&L.")
 
     # ---- suggested trades with one-click buy
     st.markdown("#### Suggested trades")
@@ -834,14 +1227,11 @@ with tab4:
                 f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{E.px(tp)}** "
                 f"(+₹{q * (tp - r.price):,.0f})"
                 + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
-                   "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else ""),
+                   "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else "")
+                + earn_html(r.symbol),
                 unsafe_allow_html=True)
             if c2.button(f"Buy {fq(q)}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
-                row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
-                                    "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
-                set_holdings(pd.concat([edited.dropna(how="all"), row], ignore_index=True))
-                st.toast(f"Added {fq(q)} {r.symbol} @ ₹{E.px(r.price)} · stop ₹{E.px(r.stop)} · take-profit ₹{E.px(tp)}. "
-                         "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
+                buy_now(r, q, tp, base=edited)
                 st.rerun()
 
 # ---------------------------------------------------------------- tab 6: backtest
@@ -1000,6 +1390,18 @@ Switch market with the buttons at the top: **Indian stocks** (NSE), **Foreign st
 Dollar prices are converted to ₹ at the latest exchange rate so everything sizes against your rupee capital.
 ETFs and coins have no company fundamentals, so their score uses technicals and news only. Crypto can be bought
 in fractions (down to 0.0001 of a coin); memecoins are very volatile - size small.
+
+### Tools
+- **⭐ Watchlist & search** - in *Stock analysis*, search any symbol (even ones outside the list) and add it to your
+  watchlist; watched symbols appear at the top of *Signals* with a Buy button when they turn bullish.
+- **☁️ Save portfolio online** (sidebar) - pick a private sync code; holdings, closed trades and watchlists for every
+  market are encrypted with it and saved after each change. Use the same code on another device to load them.
+- **📲 Telegram alerts** (sidebar) - phone messages for new buy signals and exits, run by GitHub even when this page is closed.
+- **📅 Results-day warning** - stocks with quarterly results in the next 14 days are flagged on cards and in your portfolio.
+- **🛡️ Risk overview** and **🧾 Tax report** - in *My portfolio*.
+- **Intraday charts** - 15-minute and 5-minute candles with VWAP in *Stock analysis*, for timing entries.
+- **Brokers** - Indian stocks & ETFs: Groww, Upstox, Angel One, Zerodha, Dhan · Foreign stocks: Alpaca ·
+  Crypto & memecoins: CoinDCX, WazirX, Binance. All read-only (balance only).
 
 ### How the signals are made
 **Overall score = {wt:.2f}×Technical + {wf:.2f}×Fundamental + {wn:.2f}×News** (normalised to 0-100), minus a penalty when the market is weak
