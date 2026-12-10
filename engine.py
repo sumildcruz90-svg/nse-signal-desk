@@ -502,6 +502,10 @@ class Result:
     reasons_news: list = field(default_factory=list)
     rsi: float = 50
     trend: str = ""
+    since: object = None      # date the current signal group (bullish / neutral / bearish) started
+    sessions: int = 0         # trading sessions the signal has lasted (1 = started on the latest day)
+    fresh: bool = False       # signal started on the latest trading day
+    asof: object = None       # date of the latest price candle
 
 
 def _f(x):
@@ -691,6 +695,26 @@ def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None) -> dict:
     return reg
 
 
+def decide_series(score: pd.Series, tech: pd.Series, df: pd.DataFrame) -> pd.Series:
+    """Vectorised decide(): the signal for every day."""
+    up = df["STdir"] == 1
+    above200 = df["SMA200"].notna() & (df["Close"] > df["SMA200"])
+    below50 = df["SMA50"].notna() & (df["Close"] < df["SMA50"])
+    strong = (score >= 70) & (tech >= 65) & up & above200
+    buy = (score >= 60) & (tech >= 55) & up
+    sell = (score < 40) | (~up & below50 & (tech < 45))
+    return pd.Series(np.select([strong, buy, sell], ["STRONG BUY", "BUY", "SELL / EXIT"], "HOLD / WATCH"), index=df.index)
+
+
+def signal_start(sig: pd.Series) -> tuple[object, int]:
+    """When did the current bullish / neutral / bearish run begin, and how many sessions ago."""
+    grp = sig.map({"STRONG BUY": 1, "BUY": 1, "SELL / EXIT": -1}).fillna(0).to_numpy()
+    last, n = grp[-1], 1
+    while n < len(grp) and grp[-1 - n] == last:
+        n += 1
+    return sig.index[-n].date(), n
+
+
 def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
             nifty: pd.DataFrame | None = None, regime: dict | None = None,
             weights=(0.5, 0.3, 0.2)) -> tuple[list[Result], dict]:
@@ -724,6 +748,14 @@ def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
                 n_why.append("-5  Strongly negative news flow")
             plan = trade_plan(df)
             sig = decide(score, t_s, df)
+            # signal history (price-based parts change daily; fundamentals/news held at today's values)
+            t_ser = tech_score_series(df.iloc[-300:], bench)
+            s_ser = (wt * t_ser + wf * f_s + w_n * n_s) / (wt + wf + w_n) - regime.get("penalty", 0)
+            if n_raw < -0.35 and n_cnt >= 2:
+                s_ser = s_ser - 5
+            sig_ser = decide_series(s_ser, t_ser, df.iloc[-300:])
+            sig_ser.iloc[-1] = sig
+            since, sessions = signal_start(sig_ser)
             c = df["Close"]
             m = meta.get(sym, {})
             name = m.get("name") if m.get("name") and m.get("name") != sym else (f.get("shortName") or sym)
@@ -736,7 +768,8 @@ def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
                 entry_high=plan["entry_high"], stop=plan["stop"], target1=plan["target1"],
                 target2=plan["target2"], rr=plan["rr"], reasons_tech=t_why, reasons_fund=f_why,
                 reasons_news=n_why, rsi=float(df["RSI"].iloc[-1]),
-                trend="Up" if df["STdir"].iloc[-1] == 1 else "Down"))
+                trend="Up" if df["STdir"].iloc[-1] == 1 else "Down",
+                since=since, sessions=sessions, fresh=sessions == 1, asof=df.index[-1].date()))
         except Exception:
             continue
     results.sort(key=lambda r: r.score, reverse=True)
@@ -748,6 +781,7 @@ def results_frame(results: list[Result]) -> pd.DataFrame:
         "Symbol": r.symbol, "Company": r.name, "Sector": r.sector, "Signal": r.signal,
         "Score": r.score, "Tech": r.tech, "Fund": r.fund, "News": r.news, "Price": r.price,
         "1D %": r.chg1d * 100, "1M %": r.chg1m * 100, "RSI": r.rsi, "Trend": r.trend,
+        "New today": "🆕" if r.fresh else "", "Since": r.since, "Days": r.sessions,
         "Entry": r.entry, "Stop": r.stop, "Target 1": r.target1, "Target 2": r.target2,
     } for r in results]
     return pd.DataFrame(rows)
