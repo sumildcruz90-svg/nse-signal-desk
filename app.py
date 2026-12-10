@@ -395,24 +395,35 @@ with tab4:
             st.session_state.hold = pd.read_csv(HOLD_FILE)
         except Exception:
             st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
-    up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty)", type="csv")
-    if up is not None:
+    st.session_state.setdefault("closed", [])
+    st.session_state.setdefault("hold_ver", 0)
+    st.session_state.setdefault("pending_exit", None)
+
+    def set_holdings(dfh):
+        """Replace holdings and reset the editor so its old edits don't re-apply."""
+        st.session_state.hold = dfh.reset_index(drop=True)
+        st.session_state.hold_ver += 1
         try:
-            st.session_state.hold = pd.read_csv(up)[["Symbol", "Buy price", "Qty"]]
+            st.session_state.hold.to_csv(HOLD_FILE, index=False)
+        except Exception:
+            pass
+
+    up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty)", type="csv")
+    if up is not None and st.session_state.get("_last_upload") != up.file_id:
+        try:
+            set_holdings(pd.read_csv(up)[["Symbol", "Buy price", "Qty"]])
+            st.session_state["_last_upload"] = up.file_id
         except Exception:
             st.error("CSV needs columns: Symbol, Buy price, Qty")
-    edited = st.data_editor(st.session_state.hold, num_rows="dynamic", width="stretch", key="hold_editor",
+    edited = st.data_editor(st.session_state.hold, num_rows="dynamic", width="stretch",
+                            key=f"hold_editor_{st.session_state.hold_ver}",
                             column_config={"Symbol": st.column_config.TextColumn(help="NSE symbol, e.g. TCS"),
                                            "Buy price": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0),
                                            "Qty": st.column_config.NumberColumn(min_value=0, step=1)})
     b1, b2 = st.columns(2)
     if b1.button("💾 Save holdings"):
-        st.session_state.hold = edited
-        try:
-            edited.to_csv(HOLD_FILE, index=False)
-            st.success("Saved")
-        except Exception:
-            st.info("Saved for this session (download a copy to keep it)")
+        set_holdings(edited)
+        st.success("Saved for this session - download a copy to keep it.")
     b2.download_button("⬇️ Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
 
     rows, missing = [], []
@@ -420,16 +431,16 @@ with tab4:
     if extra and not demo:
         for s, raw in E.fetch_prices(extra).items():
             ind[s] = E.add_indicators(raw)
-    for _, h in edited.dropna(subset=["Symbol"]).iterrows():
+    for idx, h in edited.dropna(subset=["Symbol"]).iterrows():
         s = str(h["Symbol"]).strip().upper()
         try:
             buy, qn = float(h["Buy price"]), float(h["Qty"])
         except (TypeError, ValueError):
             continue
-        if s not in ind or buy <= 0:
+        if s not in ind or buy <= 0 or qn <= 0:
             missing.append(s)
             continue
-        rows.append(E.exit_check(s, buy, qn, ind[s], by_sym.get(s), max_loss, target_gain))
+        rows.append({**E.exit_check(s, buy, qn, ind[s], by_sym.get(s), max_loss, target_gain), "_idx": idx})
     if missing:
         st.warning("No data for: " + ", ".join(missing))
     if rows:
@@ -443,9 +454,81 @@ with tab4:
         def color(v):
             return {"EXIT": "background-color:#c0392b;color:white", "BOOK PARTIAL PROFIT": "background-color:#f39c12;color:black",
                     "REVIEW": "background-color:#f7dc6f;color:black", "HOLD": "background-color:#27ae60;color:white"}.get(v, "")
-        st.dataframe(out.style.map(color, subset=["Action"]).format(
+        st.dataframe(out.drop(columns="_idx").style.map(color, subset=["Action"]).format(
             {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}"}),
             hide_index=True, width="stretch")
+
+        # ---- exit buttons
+        st.markdown("#### Exit a position")
+        st.caption("Records the sale here and moves it to Closed trades. **It does not sell at your broker** - "
+                   "place the sell order in Groww / Upstox / your broker app too.")
+        icon = {"EXIT": "🔴", "BOOK PARTIAL PROFIT": "🟠", "REVIEW": "🟡", "HOLD": "🟢"}
+        for i, r in out.iterrows():
+            c1, c2 = st.columns([4, 1])
+            c1.markdown(f"{icon.get(r['Action'], '⚪')} **{r['Symbol']}** · {r['Qty']:.0f} @ ₹{r['Buy']:,.2f} → LTP ₹{r['LTP']:,.2f} "
+                        f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action']}")
+            label = {"EXIT": "Exit now", "BOOK PARTIAL PROFIT": "Book profit"}.get(r["Action"], "Sell")
+            if c2.button(label, key=f"exit_{r['_idx']}_{st.session_state.hold_ver}",
+                         type="primary" if r["Action"] in ("EXIT", "BOOK PARTIAL PROFIT") else "secondary", width="stretch"):
+                st.session_state.pending_exit = {"idx": int(r["_idx"]), "sym": r["Symbol"],
+                                                 "half": r["Action"] == "BOOK PARTIAL PROFIT"}
+
+        pe = st.session_state.pending_exit
+        if pe is not None:
+            match = out[out["_idx"] == pe["idx"]]
+            if match.empty or match.iloc[0]["Symbol"] != pe["sym"]:
+                st.session_state.pending_exit = None
+            else:
+                r = match.iloc[0]
+                with st.container(border=True):
+                    st.markdown(f"**Confirm exit: {r['Symbol']}**")
+                    q1, q2 = st.columns(2)
+                    full = int(r["Qty"])
+                    qty = q1.number_input("Quantity to sell", 1, full, max(1, full // 2) if pe["half"] else full,
+                                          key=f"exit_qty_{pe['idx']}")
+                    px = q2.number_input("Sell price (₹)", 0.01, value=round(float(r["LTP"]), 2), step=0.05,
+                                         key=f"exit_px_{pe['idx']}", help="Defaults to the latest price - change it to your actual fill.")
+                    pnl = (px - r["Buy"]) * qty
+                    st.write(f"Sell **{qty}** of {full} {r['Symbol']} at **₹{px:,.2f}** → realised P&L "
+                             f"**₹{pnl:,.0f}** ({px / r['Buy'] - 1:+.1%}).")
+                    y, n = st.columns(2)
+                    if y.button("✅ Confirm exit", type="primary", width="stretch", key="exit_yes"):
+                        st.session_state.closed.append({
+                            "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": float(px),
+                            "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
+                            "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": r["Action"]})
+                        newh = edited.copy()
+                        left = full - qty
+                        if left > 0:
+                            newh.loc[pe["idx"], "Qty"] = left
+                        else:
+                            newh = newh.drop(index=pe["idx"])
+                        st.session_state.pending_exit = None
+                        set_holdings(newh)
+                        st.toast(f"Exited {qty} {r['Symbol']} - remember to sell at your broker too.")
+                        st.rerun()
+                    if n.button("Cancel", width="stretch", key="exit_no"):
+                        st.session_state.pending_exit = None
+                        st.rerun()
+
+    # ---- closed trades
+    if st.session_state.closed:
+        st.markdown("#### Closed trades")
+        cl = pd.DataFrame(st.session_state.closed)
+        wins = (cl["P&L ₹"] > 0).mean()
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Realised P&L", f"₹{cl['P&L ₹'].sum():,.0f}")
+        m2.metric("Closed trades", len(cl))
+        m3.metric("Win rate", f"{wins:.0%}")
+        st.dataframe(cl.iloc[::-1], hide_index=True, width="stretch", column_config={
+            "Buy": st.column_config.NumberColumn(format="₹%.2f"), "Sell": st.column_config.NumberColumn(format="₹%.2f"),
+            "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"), "Return %": st.column_config.NumberColumn(format="%+.1f")})
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇️ Download closed trades CSV", cl.to_csv(index=False).encode(), "closed_trades.csv", "text/csv")
+        if d2.button("Clear closed trades"):
+            st.session_state.closed = []
+            st.rerun()
+        st.caption("Closed trades are kept only while this page is open - download the CSV to keep a record.")
 
 # ---------------------------------------------------------------- tab 6: backtest
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
