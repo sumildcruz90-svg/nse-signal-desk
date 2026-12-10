@@ -38,6 +38,56 @@ def badge(sig):
 
 
 # ---------------------------------------------------------------- sidebar
+# ---------------------------------------------------------------- broker connection (read-only balance)
+def _secret(name, default=None):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
+UPSTOX_CFG = {"key": _secret("UPSTOX_API_KEY"), "secret": _secret("UPSTOX_API_SECRET"),
+              "redirect": _secret("UPSTOX_REDIRECT_URI", "https://nse-signal-desk.streamlit.app")}
+st.session_state.setdefault("broker_conn", None)
+st.session_state.setdefault("broker_err", None)
+st.session_state.setdefault("capital_input", 500_000)
+
+
+def broker_connect(broker, token):
+    try:
+        amt, _ = E.broker_funds(broker, token)
+        st.session_state.broker_conn = {"broker": broker, "token": token.strip(), "amt": amt, "ts": time.time()}
+        st.session_state.broker_err = None
+    except E.BrokerError as e:
+        st.session_state.broker_err = str(e)
+
+
+def broker_disconnect():
+    st.session_state.broker_conn = None
+    st.session_state.broker_token = ""
+    st.session_state.broker_err = None
+
+
+# Upstox sends you back here with ?code=... after you log in
+if "code" in st.query_params and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
+    try:
+        tok = E.upstox_exchange_code(st.query_params["code"], UPSTOX_CFG["key"], UPSTOX_CFG["secret"], UPSTOX_CFG["redirect"])
+        st.session_state.broker_name = "Upstox"
+        broker_connect("Upstox", tok)
+    except E.BrokerError as e:
+        st.session_state.broker_err = str(e)
+    st.query_params.clear()
+
+# re-read the balance every 5 minutes while connected
+_bc = st.session_state.broker_conn
+if _bc and time.time() - _bc["ts"] > 300:
+    try:
+        _bc["amt"], _ = E.broker_funds(_bc["broker"], _bc["token"])
+        st.session_state.broker_err = None
+    except E.BrokerError as e:
+        st.session_state.broker_err = f"Balance not refreshed: {e}"
+    _bc["ts"] = time.time()
+
 with st.sidebar:
     st.header("⚙️ Settings")
     index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
@@ -48,8 +98,37 @@ with st.sidebar:
     wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05)
     wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
     st.subheader("Risk settings")
-    capital = st.number_input("Trading capital (₹)", 500, 100_000_000, 500_000, 500,
-                              help="Minimum ₹500. Below ₹50,000 one stock may use your whole capital.")
+    conn = st.session_state.broker_conn
+    with st.expander("🔗 Connect Groww / Upstox" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
+        broker = st.selectbox("Broker", ["Groww", "Upstox"], key="broker_name")
+        if broker == "Upstox" and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
+            st.link_button("Log in with Upstox", E.upstox_login_url(UPSTOX_CFG["key"], UPSTOX_CFG["redirect"]), width="stretch")
+            st.caption("…or paste a token below.")
+        token = st.text_input("Access token", type="password", key="broker_token",
+                              help=("Groww app/website → Trading APIs → generate an access token (expires 6 AM daily)."
+                                    if broker == "Groww" else
+                                    "Upstox developer app → generate an access token (valid for one day)."))
+        k1, k2 = st.columns(2)
+        k1.button("Connect", width="stretch", type="primary",
+                  on_click=lambda: broker_connect(st.session_state.broker_name, st.session_state.broker_token))
+        if conn:
+            k2.button("Disconnect", width="stretch", on_click=broker_disconnect)
+        if conn:
+            st.success(f"{conn['broker']}: ₹{conn['amt']:,.2f} available to trade "
+                       f"(checked {datetime.fromtimestamp(conn['ts'], E.IST).strftime('%I:%M %p')})")
+        if st.session_state.broker_err:
+            st.error(st.session_state.broker_err)
+        st.caption("Read-only: the app only reads your balance and never places orders. Your token stays in this "
+                   "browser session's memory - it isn't saved or sent anywhere else, and you paste it again next visit.")
+        use_bal = st.toggle("Use broker balance as trading capital", value=True, disabled=not conn)
+    if conn and use_bal:
+        st.session_state.capital_input = int(min(100_000_000, max(500, conn["amt"])))
+    capital = st.number_input("Trading capital (₹)", 500, 100_000_000, step=500, key="capital_input",
+                              disabled=bool(conn and use_bal),
+                              help="Set from your broker balance while connected. Minimum ₹500. "
+                                   "Below ₹50,000 one stock may use your whole capital.")
+    if conn and use_bal and conn["amt"] < 500:
+        st.caption(f"Your balance ₹{conn['amt']:,.2f} is below the ₹500 minimum, so ₹500 is used.")
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
     max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
     target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
@@ -410,7 +489,7 @@ with tab4:
     st.session_state.hold = norm_hold(st.session_state.hold)
     st.session_state.setdefault("closed", [])
     st.session_state.setdefault("hold_ver", 0)
-    st.session_state.setdefault("pending_exit", None)
+    st.session_state.setdefault("last_exit", None)
 
     def set_holdings(dfh):
         """Replace holdings and reset the editor so its old edits don't re-apply."""
@@ -491,59 +570,48 @@ with tab4:
              "Stop loss": "₹{:.2f}", "Take profit": "₹{:.2f}"}, na_rep="—"),
             hide_index=True, width="stretch")
 
-        # ---- exit buttons
+        # ---- exit buttons (one click, no confirmation; Undo below)
         st.markdown("#### Exit a position")
-        st.caption("Records the sale here and moves it to Closed trades. **It does not sell at your broker** - "
-                   "place the sell order in Groww / Upstox / your broker app too.")
+        st.caption("One click sells the whole position (Book profit sells half) at your stop-loss / take-profit level if it "
+                   "was hit, otherwise at the latest price, and moves it to Closed trades. **It does not sell at your broker** - "
+                   "place the sell order in Groww / Upstox too.")
         icon = {"EXIT": "🔴", "BOOK PARTIAL PROFIT": "🟠", "REVIEW": "🟡", "HOLD": "🟢"}
         for i, r in out.iterrows():
             c1, c2 = st.columns([4, 1])
             c1.markdown(f"{icon.get(r['Action'], '⚪')} **{r['Symbol']}** · {r['Qty']:.0f} @ ₹{r['Buy']:,.2f} → LTP ₹{r['LTP']:,.2f} "
                         f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action']}")
-            label = {"EXIT": "Exit now", "BOOK PARTIAL PROFIT": "Book profit"}.get(r["Action"], "Sell")
+            full = int(r["Qty"])
+            half = r["Action"] == "BOOK PARTIAL PROFIT" and full > 1
+            qty = max(1, full // 2) if half else full
+            label = f"Book profit ({qty})" if half else ("Exit now" if r["Action"] == "EXIT" else "Sell")
             if c2.button(label, key=f"exit_{r['_idx']}_{st.session_state.hold_ver}",
                          type="primary" if r["Action"] in ("EXIT", "BOOK PARTIAL PROFIT") else "secondary", width="stretch"):
-                st.session_state.pending_exit = {"idx": int(r["_idx"]), "sym": r["Symbol"],
-                                                 "half": r["Action"] == "BOOK PARTIAL PROFIT"}
+                px = float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"])
+                pnl = (px - r["Buy"]) * qty
+                st.session_state.last_exit = {"hold": edited.copy(), "n_closed": len(st.session_state.closed),
+                                              "text": f"{qty} {r['Symbol']} @ ₹{px:,.2f}"}
+                st.session_state.closed.append({
+                    "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": px,
+                    "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
+                    "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": str(r["Why"]).split(" · ")[0]})
+                newh = edited.copy()
+                if full - qty > 0:
+                    newh.loc[r["_idx"], "Qty"] = full - qty
+                else:
+                    newh = newh.drop(index=r["_idx"])
+                set_holdings(newh)
+                st.toast(f"Sold {qty} {r['Symbol']} @ ₹{px:,.2f} (P&L ₹{pnl:,.0f}) - sell at your broker too.")
+                st.rerun()
 
-        pe = st.session_state.pending_exit
-        if pe is not None:
-            match = out[out["_idx"] == pe["idx"]]
-            if match.empty or match.iloc[0]["Symbol"] != pe["sym"]:
-                st.session_state.pending_exit = None
-            else:
-                r = match.iloc[0]
-                with st.container(border=True):
-                    st.markdown(f"**Confirm exit: {r['Symbol']}**")
-                    q1, q2 = st.columns(2)
-                    full = int(r["Qty"])
-                    qty = q1.number_input("Quantity to sell", 1, full, max(1, full // 2) if pe["half"] else full,
-                                          key=f"exit_qty_{pe['idx']}")
-                    px0 = float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"])
-                    px = q2.number_input("Sell price (₹)", 0.01, value=round(px0, 2), step=0.05,
-                                         key=f"exit_px_{pe['idx']}", help="Defaults to the latest price - change it to your actual fill.")
-                    pnl = (px - r["Buy"]) * qty
-                    st.write(f"Sell **{qty}** of {full} {r['Symbol']} at **₹{px:,.2f}** → realised P&L "
-                             f"**₹{pnl:,.0f}** ({px / r['Buy'] - 1:+.1%}).")
-                    y, n = st.columns(2)
-                    if y.button("✅ Confirm exit", type="primary", width="stretch", key="exit_yes"):
-                        st.session_state.closed.append({
-                            "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": float(px),
-                            "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
-                            "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": str(r["Why"]).split(" · ")[0]})
-                        newh = edited.copy()
-                        left = full - qty
-                        if left > 0:
-                            newh.loc[pe["idx"], "Qty"] = left
-                        else:
-                            newh = newh.drop(index=pe["idx"])
-                        st.session_state.pending_exit = None
-                        set_holdings(newh)
-                        st.toast(f"Exited {qty} {r['Symbol']} - remember to sell at your broker too.")
-                        st.rerun()
-                    if n.button("Cancel", width="stretch", key="exit_no"):
-                        st.session_state.pending_exit = None
-                        st.rerun()
+    le = st.session_state.get("last_exit")
+    if le:
+        u1, u2 = st.columns([4, 1])
+        u1.caption(f"Last sale: {le['text']}. Pressed by mistake? Undo puts it back.")
+        if u2.button("↩️ Undo", width="stretch", key=f"undo_{st.session_state.hold_ver}"):
+            st.session_state.closed = st.session_state.closed[:le["n_closed"]]
+            st.session_state.last_exit = None
+            set_holdings(le["hold"])
+            st.rerun()
 
     # ---- closed trades
     if st.session_state.closed:
