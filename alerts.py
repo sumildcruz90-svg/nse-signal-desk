@@ -149,6 +149,8 @@ def main() -> int:
             print("Could not load the saved portfolio:", e)
         if saved:
             books = {m: X.book_from_json(b)[0] for m, b in (saved.get("books") or {}).items()}
+            books = {m: (h if "Symbol" in h.columns else pd.DataFrame(columns=["Symbol", "Buy price", "Qty"]))
+                     for m, h in books.items()}       # an empty saved portfolio has no columns
             watch = saved.get("watch") or {}
     held = [m for m, h in books.items() if m in ALL and len(h.dropna(how="all"))]
 
