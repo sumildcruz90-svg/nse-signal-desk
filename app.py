@@ -530,6 +530,49 @@ with tab4:
             st.rerun()
         st.caption("Closed trades are kept only while this page is open - download the CSV to keep a record.")
 
+    # ---- suggested trades with one-click buy
+    st.markdown("#### Suggested trades")
+    held = {str(x).strip().upper() for x in edited["Symbol"].dropna()}
+    try:
+        invested = float((pd.to_numeric(edited["Buy price"], errors="coerce") * pd.to_numeric(edited["Qty"], errors="coerce")).sum())
+    except Exception:
+        invested = 0.0
+    cash = max(0.0, capital - invested)
+    st.caption(f"Sized for your ₹{capital:,.0f} capital and {risk_pct:g}% risk per trade · ₹{invested:,.0f} already invested · "
+               f"**₹{cash:,.0f} available**. New-today signals first. **Buy adds the stock to your holdings here - "
+               "it does not place an order at your broker**, so buy it in Groww / Upstox too.")
+    sugg = []
+    for r in sorted([r for r in results if r.signal in ("STRONG BUY", "BUY") and r.symbol not in held],
+                    key=lambda r: (not r.fresh, -r.score)):
+        px = r.price
+        per = px - r.stop
+        if per <= 0:
+            continue
+        q = int(min(risk_amt // per, capital * CAP_FRAC // px, cash // px))
+        if q < 1:
+            continue
+        sugg.append((r, q))
+        if len(sugg) == 5:
+            break
+    if not sugg:
+        st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
+    for r, q in sugg:
+        with st.container(border=True):
+            c1, c2 = st.columns([4, 1])
+            stretched = r.price > r.entry_high
+            c1.markdown(
+                f"{'🆕 ' if r.fresh else ''}**{r.symbol}** {badge(r.signal)} · score {r.score:.0f}<br>"
+                f"Buy **{q}** @ **₹{r.price:,.2f}** = ₹{q * r.price:,.0f} · Stop ₹{r.stop:,.1f} "
+                f"(risk ₹{q * (r.price - r.stop):,.0f}) · Targets ₹{r.target1:,.1f} / ₹{r.target2:,.1f}"
+                + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{r.entry_low:,.1f}-{r.entry_high:,.1f}) - "
+                   "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else ""),
+                unsafe_allow_html=True)
+            if c2.button(f"Buy {q}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
+                row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q]})
+                set_holdings(pd.concat([edited.dropna(how="all"), row], ignore_index=True))
+                st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} to your holdings - buy it at your broker too.")
+                st.rerun()
+
 # ---------------------------------------------------------------- tab 6: backtest
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
 def c_prices_long(symbols):
