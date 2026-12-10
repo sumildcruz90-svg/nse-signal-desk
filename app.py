@@ -2,8 +2,10 @@
 NSE Stock Signal App - Streamlit UI
 Run:  streamlit run app.py
 """
+import math
 import os
 import time
+from zoneinfo import ZoneInfo
 from datetime import datetime, time as dtime
 
 import numpy as np
@@ -14,8 +16,7 @@ from plotly.subplots import make_subplots
 
 import engine as E
 
-st.set_page_config(page_title="NSE Signal Desk", page_icon="📈", layout="wide")
-HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "holdings.csv")
+st.set_page_config(page_title="Signal Desk", page_icon="📈", layout="wide")
 
 st.markdown("""
 <style>
@@ -35,6 +36,35 @@ SIG_CLASS = {"STRONG BUY": "SB", "BUY": "B", "HOLD / WATCH": "H", "SELL / EXIT":
 
 def badge(sig):
     return f"<span class='sig {SIG_CLASS.get(sig, 'H')}'>{sig}</span>"
+
+
+# ---------------------------------------------------------------- market switcher (each market is its own section)
+st.title("📈 Signal Desk")
+mkt = st.segmented_control("Market", list(E.MARKETS), format_func=lambda k: E.MARKETS[k]["label"],
+                           key="market", default="india", label_visibility="collapsed") or "india"
+M = E.MARKETS[mkt]
+FRAC, SMALL = M["fractional"], M["small"]          # crypto can be bought in fractions; memecoins cost fractions of ₹1
+BENCH_NAME, VIX_NAME = M["bench_name"], M["vix_name"]
+BENCH_THE = BENCH_NAME if M["kind"] == "crypto" else "the " + BENCH_NAME   # "holding Bitcoin" / "holding the Nifty 50"
+UNIT = {"stock": "stocks", "etf": "ETFs", "crypto": "coins"}[M["kind"]]
+PXF = "₹%.6g" if SMALL else "₹%.2f"                # table price format
+
+
+def PXS(v):                                          # styler price format
+    return "—" if pd.isna(v) else "₹" + E.px(v)
+
+
+def qround(x):
+    """Whole shares/ETF units/memecoins; crypto down to 0.0001 of a coin."""
+    return math.floor(x * 1e4) / 1e4 if FRAC else int(x)
+
+
+def fq(q):
+    return (f"{q:,.4f}".rstrip("0").rstrip(".") if FRAC else f"{int(q):,}")
+
+
+HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "holdings.csv" if mkt == "india" else f"holdings_{mkt}.csv")
 
 
 # ---------------------------------------------------------------- sidebar
@@ -106,12 +136,17 @@ if _bc and time.time() - _bc["ts"] > 300:
 
 with st.sidebar:
     st.header("⚙️ Settings")
-    index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
-                              help="Official NSE index lists, downloaded live")
+    if mkt == "india":
+        index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
+                                  help="Official NSE index lists, downloaded live")
+    else:
+        index_name = mkt
+        st.caption(f"Market: **{M['label']}**" + (" · prices shown in ₹ (converted from US$)" if M["usd"] else ""))
     demo = st.toggle("Demo mode (offline sample data)", value=os.environ.get("DEMO") == "1")
     st.subheader("Score weights")
     wt = st.slider("Technical", 0.0, 1.0, 0.5, 0.05)
-    wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05)
+    wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05, disabled=not M["fund"],
+                   help=None if M["fund"] else "ETFs and coins have no company fundamentals, so this is not used here.")
     wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
     st.subheader("Risk settings")
     conn = st.session_state.broker_conn
@@ -139,7 +174,7 @@ with st.sidebar:
         if conn:
             k2.button("Disconnect", width="stretch", on_click=broker_disconnect)
         if conn:
-            st.success(f"{conn['broker']}: ₹{conn['amt']:,.2f} available to trade "
+            st.success(f"{conn['broker']}: ₹{E.px(conn['amt'])} available to trade "
                        f"(checked {datetime.fromtimestamp(conn['ts'], E.IST).strftime('%I:%M %p')})")
         if conn and conn["broker"] == "Angel One":
             st.caption("Angel One's 'available cash' can include margin, so it may be a little more than your own cash.")
@@ -155,23 +190,25 @@ with st.sidebar:
                               help="Set from your broker balance while connected. Minimum ₹500. "
                                    "Below ₹50,000 one stock may use your whole capital.")
     if conn and use_bal and conn["amt"] < 500:
-        st.caption(f"Your balance ₹{conn['amt']:,.2f} is below the ₹500 minimum, so ₹500 is used.")
+        st.caption(f"Your balance ₹{E.px(conn['amt'])} is below the ₹500 minimum, so ₹500 is used.")
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
     max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
     target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
     auto = st.toggle("Auto-refresh every 5 min while market is open", value=True,
-                     help="Mon-Fri, 9:15 AM - 3:30 PM IST. Exchange holidays are not detected.")
+                     help={"india": "Mon-Fri, 9:15 AM - 3:30 PM IST.", "etf": "Mon-Fri, 9:15 AM - 3:30 PM IST.",
+                           "foreign": "Mon-Fri, 9:30 AM - 4 PM New York time (about 8 PM - 2:30 AM IST)."}.get(
+                         mkt, "Crypto trades 24/7, so it refreshes all the time.") + " Exchange holidays are not detected.")
     if st.button("🔄 Refresh all data", width="stretch"):
         st.cache_data.clear()
         st.rerun()
-    st.caption("Prices: Yahoo Finance (≈15 min delay), re-checked every 5 min during market hours. News: ET, Moneycontrol, Mint, "
-               "Business Standard, NDTV Profit, Google News.")
+    st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
+               + ", ".join(E.FEEDS_BY_MARKET[M["news"]]) + ", Google News.")
 
 
 # ---------------------------------------------------------------- data (cached)
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def c_universe(name):
-    return E.load_universe(name)
+def c_universe(market, name):
+    return E.load_market_universe(market, name)
 
 
 REFRESH_SEC = 300  # auto-refresh interval during market hours
@@ -179,61 +216,81 @@ LIVE_TTL = 270     # price/news cache just under the refresh interval, so each r
 
 
 def market_open(now=None):
-    now = now or datetime.now(E.IST)
-    return now.weekday() < 5 and dtime(9, 15) <= now.time() <= dtime(15, 30)
+    """Is this market trading right now? Crypto never closes."""
+    if M["hours"] is None:
+        return True
+    tz, start, end = M["hours"]
+    now = (now or datetime.now(E.IST)).astimezone(ZoneInfo(tz))
+    return now.weekday() < 5 and dtime(*start) <= now.time() <= dtime(*end)
 
 
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False)
-def c_prices(symbols):
-    return E.fetch_prices(list(symbols))
+def c_fx():
+    return E.fetch_usdinr()
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
+def c_prices(symbols, suffix=".NS", usd=False, period="2y"):
+    """Daily prices; dollar markets are converted to rupees. Returns (prices, usd_inr_rate or None)."""
+    p = E.fetch_prices(list(symbols), period=period, suffix=suffix)
+    if not usd:
+        return p, None
+    fx = c_fx()
+    return (E.to_inr(p, fx), fx) if fx else ({}, None)
 
 
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
-def c_funds(symbols):
-    return E.fetch_fundamentals(list(symbols))
+def c_funds(symbols, suffix=".NS"):
+    return E.fetch_fundamentals(list(symbols), suffix=suffix)
 
 
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False)
-def c_news(symbols, names):
+def c_news(symbols, names, feeds="india"):
     uni = pd.DataFrame({"symbol": symbols, "name": names, "sector": ""})
-    return E.tag_news(E.fetch_market_news(), E.build_alias_map(uni))
+    return E.tag_news(E.fetch_market_news(E.FEEDS_BY_MARKET[feeds]), E.build_alias_map(uni))
 
 
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False)
-def c_index():
-    return E.fetch_index("^NSEI"), E.fetch_index("^INDIAVIX"), E.fetch_index("^NSEBANK")
+def c_index(bench, vix):
+    return E.fetch_index(bench), (E.fetch_index(vix) if vix else None)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def c_stock_news(sym, name):
-    return E.fetch_stock_news(sym, name)
+def c_stock_news(sym, name, kind="stock"):
+    return E.fetch_stock_news(sym, name, kind)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def c_demo():
-    return E.make_demo()
+def c_demo(market="india"):
+    return E.make_demo(market=market)
 
 
 def load_all():
     if demo:
-        uni, prices, funds, news, nifty = c_demo()
-        return uni, "Demo data - synthetic prices and headlines, not real", prices, funds, news, nifty, None, None
+        uni, prices, funds, news, nifty = c_demo(mkt)
+        return (uni, "Demo data - synthetic prices and headlines, not real", prices, funds if M["fund"] else {},
+                news, nifty, None, None)
     with st.status("Loading market data…", expanded=True) as stt:
-        uni, note = c_universe(index_name)
+        uni, note = c_universe(mkt, index_name)
         st.write(f"📋 {note}")
         syms = tuple(uni["symbol"])
-        st.write(f"💹 Downloading 2 years of daily prices for {len(syms)} stocks…")
-        prices = c_prices(syms)
-        if len(prices) < 10:
+        st.write(f"💹 Downloading 2 years of daily prices for {len(syms)} {UNIT}…")
+        prices, fx = c_prices(syms, M["suffix"], M["usd"])
+        if M["usd"] and not fx:
+            stt.update(label="Could not get the US$ → ₹ exchange rate", state="error")
+            return None
+        if len(prices) < min(10, max(3, len(syms) // 3)):
             stt.update(label="Could not download prices", state="error")
             return None
-        st.write(f"🏦 Fundamentals for {len(prices)} stocks (cached 24h; first run takes ~1-2 min)…")
-        funds = c_funds(tuple(sorted(prices)))
+        funds = {}
+        if M["fund"]:
+            st.write(f"🏦 Fundamentals for {len(prices)} {UNIT} (cached 24h; first run takes ~1-2 min)…")
+            funds = c_funds(tuple(sorted(prices)), M["suffix"])
         st.write("📰 Reading market news feeds…")
-        news = c_news(syms, tuple(uni["name"]))
-        nifty, vix, bank = c_index()
-        stt.update(label=f"Loaded {len(prices)} stocks · {len(news)} headlines", state="complete", expanded=False)
-    return uni, note, prices, funds, news, nifty, vix, bank
+        news = c_news(syms, tuple(uni["name"]), M["news"])
+        nifty, vix = c_index(M["bench"], M["vix"])
+        stt.update(label=f"Loaded {len(prices)} {UNIT} · {len(news)} headlines", state="complete", expanded=False)
+    return uni, note, prices, funds, news, nifty, vix, fx
 
 
 st.session_state["_last_full_run"] = time.time()
@@ -251,9 +308,10 @@ loaded = load_all()
 if loaded is None:
     st.error("Price download failed (internet / Yahoo Finance blocked?). Switch on **Demo mode** in the sidebar to try the app.")
     st.stop()
-uni, note, prices, funds, news, nifty, vix, bank = loaded
-regime = E.market_regime(nifty, vix)
-results, ind = E.analyse(uni, prices, funds, news, nifty, regime, (wt, wf, wn))
+uni, note, prices, funds, news, nifty, vix, fx = loaded
+regime = E.market_regime(nifty, vix, BENCH_NAME, VIX_NAME or "VIX")
+results, ind = E.analyse(uni, prices, funds, news, nifty, regime, (wt, wf, wn),
+                         use_fund=M["fund"], bench_name=BENCH_NAME)
 by_sym = {r.symbol: r for r in results}
 df = E.results_frame(results)
 risk_amt = capital * risk_pct / 100
@@ -265,8 +323,8 @@ CAP_FRAC = 1.0 if capital < 50_000 else 0.20  # small accounts may put all capit
 def qty_for(r):
     entry = (r.entry_low + r.entry_high) / 2
     per = max(entry - r.stop, 0.01)
-    q = int(risk_amt // per)
-    return max(0, min(q, int(capital * CAP_FRAC // entry)))
+    q = qround(risk_amt / per)
+    return max(0, min(q, qround(capital * CAP_FRAC / entry)))
 
 
 def since_text(r):
@@ -280,44 +338,53 @@ def card(r):
     return f"""<div class='card'><b>{r.symbol}</b> <span class='small'>{r.name[:28]}</span><br>
 {badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
 <span class='small'>{since_text(r)}</span><br>
-<span class='small'>LTP</span> ₹{r.price:,.1f} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
-🟢 {r.entry}<br>🔴 Stop-loss ₹{r.stop:,.1f} &nbsp; 🎯 ₹{r.target1:,.1f} / ₹{r.target2:,.1f}<br>
+<span class='small'>LTP</span> ₹{E.px(r.price)} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
+🟢 {r.entry}<br>🔴 Stop-loss ₹{E.px(r.stop)} &nbsp; 🎯 ₹{E.px(r.target1)} / ₹{E.px(r.target2)}<br>
 <span class='small'>{qty_text(r)}</span></div>"""
 
 
 def qty_text(r):
     q = qty_for(r)
-    if q >= 1:
-        return f"Suggested qty: {q} (risk ₹{risk_amt:,.0f})"
-    if r.price > capital:
-        return f"1 share costs ₹{r.price:,.0f} - more than your ₹{capital:,.0f} capital"
+    if q > 0:
+        return f"Suggested qty: {fq(q)} (risk ₹{risk_amt:,.0f})"
+    if r.price > capital and not FRAC:
+        return f"1 unit costs ₹{E.px(r.price)} - more than your ₹{capital:,.0f} capital"
     return f"Stop is too far for a ₹{risk_amt:,.0f} risk - 1 share would risk ₹{r.price - r.stop:,.0f}"
 
 
 # ---------------------------------------------------------------- header
-st.title("📈 NSE Signal Desk")
 asof = max((r.asof for r in results if r.asof), default=None)
 st.caption(f"{note} · prices up to **{asof.strftime('%a %d %b %Y') if asof else '—'}** · "
            f"refreshed {datetime.now(E.IST).strftime('%d %b, %I:%M %p IST')} · Educational tool, not investment advice.")
 _now = datetime.now(E.IST)
-if asof and not demo and _now.weekday() < 5 and _now.hour >= 16 and asof < _now.date():
+if asof and not demo and mkt in ("india", "etf") and _now.weekday() < 5 and _now.hour >= 16 and asof < _now.date():
     st.info(f"Today's closing prices aren't in yet (latest is {asof.strftime('%d %b')}). "
             "Yahoo Finance usually updates within an hour of the 3:30 PM close - press **Refresh all data** later.")
 if demo:
     st.warning("Demo mode: all prices, fundamentals and headlines are synthetic sample data.")
 elif market_open():
     nxt = datetime.fromtimestamp(st.session_state["_last_full_run"] + REFRESH_SEC, E.IST).strftime("%I:%M %p")
-    st.warning("📡 **Market is open - signals are provisional.** Today's candle is still forming, so a BUY or SELL "
-               "can change before the 3:30 PM close. Signals are most reliable after about 4 PM. "
-               + (f"Next auto-refresh around {nxt} (prices are ~15 min delayed)." if auto else "Auto-refresh is off."))
+    if M["hours"] is None:
+        st.info("🌐 **Crypto trades 24/7.** Each daily candle closes at 5:30 AM IST (midnight UTC), so signals can change "
+                "at any time of day and are most settled just after 5:30 AM. Coins can move 10-20% in a day. "
+                + (f"Next auto-refresh around {nxt}." if auto else "Auto-refresh is off."))
+    else:
+        close_txt = "the 4 PM New York close (about 2:30 AM IST)" if mkt == "foreign" else "the 3:30 PM close"
+        st.warning(f"📡 **Market is open - signals are provisional.** Today's candle is still forming, so a BUY or SELL "
+                   f"can change before {close_txt}. "
+                   + (f"Next auto-refresh around {nxt} (prices are ~15 min delayed)." if auto else "Auto-refresh is off."))
 
 above200 = np.mean([d["Close"].iloc[-1] > d["SMA200"].iloc[-1] for d in ind.values() if pd.notna(d["SMA200"].iloc[-1])]) if ind else 0
 counts = df["Signal"].value_counts()
 mood = np.mean([n["sentiment"] for n in news[:80]]) if news else 0
 c1, c2, c3, c4, c5, c6 = st.columns(6)
-c1.metric("Nifty 50", f"{regime.get('nifty', 0):,.0f}" if "nifty" in regime else "—",
+c1.metric(BENCH_NAME + (" (US$)" if M["kind"] == "crypto" else ""),
+          f"{regime.get('nifty', 0):,.0f}" if "nifty" in regime else "—",
           f"{regime.get('nifty_chg', 0):+.2%}" if "nifty_chg" in regime else None)
-c2.metric("India VIX", f"{regime['vix']:.2f}" if "vix" in regime else "—")
+if VIX_NAME:
+    c2.metric(VIX_NAME, f"{regime['vix']:.2f}" if "vix" in regime else "—")
+else:
+    c2.metric("US$ → ₹", f"₹{E.px(fx)}" if fx else "—")
 c3.metric("Market regime", regime["label"])
 c4.metric("Breadth (>200 DMA)", f"{above200:.0%}")
 c5.metric("News mood", f"{mood:+.2f}", "positive" if mood > 0.05 else ("negative" if mood < -0.05 else "neutral"),
@@ -341,14 +408,28 @@ def norm_hold(dfh):
     return dfh[HCOLS]
 
 
-if "hold" not in st.session_state:
-    try:
-        st.session_state.hold = pd.read_csv(HOLD_FILE)
-    except Exception:
-        st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
+st.session_state.setdefault("books", {})       # each market keeps its own holdings and closed trades
+st.session_state.setdefault("hold_ver", 0)
+if st.session_state.get("book_mkt") != mkt:
+    prev = st.session_state.get("book_mkt")
+    if prev is not None and "hold" in st.session_state:
+        st.session_state.books[prev] = {"hold": st.session_state.hold, "closed": st.session_state.get("closed", []),
+                                        "last_exit": st.session_state.get("last_exit")}
+    book = st.session_state.books.get(mkt)
+    if book:
+        st.session_state.hold, st.session_state.closed = book["hold"], book["closed"]
+        st.session_state.last_exit = book["last_exit"]
+    else:
+        try:
+            st.session_state.hold = pd.read_csv(HOLD_FILE)
+        except Exception:
+            st.session_state.hold = (pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
+                                     if mkt == "india" else pd.DataFrame(columns=HCOLS))
+        st.session_state.closed, st.session_state.last_exit = [], None
+    st.session_state.hold_ver += 1
+    st.session_state.book_mkt = mkt
 st.session_state.hold = norm_hold(st.session_state.hold)
 st.session_state.setdefault("closed", [])
-st.session_state.setdefault("hold_ver", 0)
 st.session_state.setdefault("last_exit", None)
 
 
@@ -376,7 +457,7 @@ def buy_plan(r, cash):
     px, per = r.price, r.price - r.stop
     if per <= 0:
         return 0, None
-    q = int(min(risk_amt // per, capital * CAP_FRAC // px, cash // px))
+    q = qround(min(risk_amt / per, capital * CAP_FRAC / px, cash / px))
     tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per
     return max(q, 0), tp
 
@@ -386,7 +467,7 @@ def buy_now(r, q, tp, base=None):
     row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
                         "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
     set_holdings(pd.concat([base.dropna(how="all"), row], ignore_index=True))
-    st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} · stop ₹{r.stop:,.2f} · take-profit ₹{tp:,.2f}. "
+    st.toast(f"Added {fq(q)} {r.symbol} @ ₹{E.px(r.price)} · stop ₹{E.px(r.stop)} · take-profit ₹{E.px(tp)}. "
              "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
 
 
@@ -397,12 +478,12 @@ def buy_button(r, where):
         st.button("✓ In your portfolio", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
         return
     q, tp = buy_plan(r, cash_left()[0])
-    if q < 1:
+    if q <= 0:
         st.button("Can't afford with your capital", key=f"{where}_na_{r.symbol}", disabled=True, width="stretch")
         return
-    if st.button(f"Buy {q} @ ₹{r.price:,.2f}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
+    if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
                  type="primary", width="stretch",
-                 help=f"Adds {q} shares to My portfolio with stop-loss ₹{r.stop:,.2f} and take-profit ₹{tp:,.2f}. "
+                 help=f"Adds {fq(q)} to My portfolio with stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. "
                       "It does not place an order at your broker."):
         buy_now(r, q, tp)
         st.rerun()
@@ -463,10 +544,10 @@ with tab1:
     st.dataframe(view, hide_index=True, width="stretch", height=520, column_config={
         "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
         "Tech": st.column_config.NumberColumn(format="%.0f"), "Fund": st.column_config.NumberColumn(format="%.0f"),
-        "News": st.column_config.NumberColumn(format="%.0f"), "Price": st.column_config.NumberColumn(format="₹%.2f"),
+        "News": st.column_config.NumberColumn(format="%.0f"), "Price": st.column_config.NumberColumn(format=PXF),
         "1D %": st.column_config.NumberColumn(format="%+.2f"), "1M %": st.column_config.NumberColumn(format="%+.1f"),
-        "RSI": st.column_config.NumberColumn(format="%.0f"), "Stop": st.column_config.NumberColumn(format="₹%.1f"),
-        "Target 1": st.column_config.NumberColumn(format="₹%.1f"), "Target 2": st.column_config.NumberColumn(format="₹%.1f"),
+        "RSI": st.column_config.NumberColumn(format="%.0f"), "Stop": st.column_config.NumberColumn(format=PXF),
+        "Target 1": st.column_config.NumberColumn(format=PXF), "Target 2": st.column_config.NumberColumn(format=PXF),
         "Since": st.column_config.DateColumn(format="DD MMM"), "Days": st.column_config.NumberColumn(help="Trading sessions the signal has lasted"),
     })
     st.download_button("⬇️ Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
@@ -479,7 +560,7 @@ with tab2:
     st.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
     st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}</span>", unsafe_allow_html=True)
     m = st.columns(6)
-    m[0].metric("Price", f"₹{r.price:,.2f}", f"{r.chg1d:+.2%}")
+    m[0].metric("Price", f"₹{E.px(r.price)}", f"{r.chg1d:+.2%}")
     m[1].metric("Overall score", f"{r.score:.0f}/100")
     m[2].metric("Technical", f"{r.tech:.0f}")
     m[3].metric("Fundamental", f"{r.fund:.0f}")
@@ -495,7 +576,7 @@ with tab2:
     fig.add_trace(go.Scatter(x=d.index, y=st_up, name="Supertrend ↑", line=dict(color="#27ae60", width=1.5, dash="dot")), 1, 1)
     fig.add_trace(go.Scatter(x=d.index, y=st_dn, name="Supertrend ↓", line=dict(color="#c0392b", width=1.5, dash="dot")), 1, 1)
     for y, nm, colr in ((r.stop, "Stop", "#c0392b"), (r.target1, "T1", "#27ae60"), (r.target2, "T2", "#1e8449")):
-        fig.add_hline(y=y, line=dict(color=colr, width=1, dash="dash"), annotation_text=f"{nm} ₹{y:,.1f}", row=1, col=1)
+        fig.add_hline(y=y, line=dict(color=colr, width=1, dash="dash"), annotation_text=f"{nm} ₹{E.px(y)}", row=1, col=1)
     fig.add_trace(go.Scatter(x=d.index, y=d["RSI"], name="RSI", line=dict(color="#7f8c8d")), 2, 1)
     fig.add_hline(y=70, line=dict(color="red", width=0.8, dash="dot"), row=2, col=1)
     fig.add_hline(y=30, line=dict(color="green", width=0.8, dash="dot"), row=2, col=1)
@@ -516,10 +597,10 @@ with tab2:
         st.markdown("#### Trade plan")
         st.markdown(f"""
 - **Entry:** {r.entry}
-- **Stop-loss:** ₹{r.stop:,.1f} ({(r.stop / r.price - 1):+.1%})
-- **Target 1 (2R):** ₹{r.target1:,.1f} ({(r.target1 / r.price - 1):+.1%})
-- **Target 2 (3R):** ₹{r.target2:,.1f} ({(r.target2 / r.price - 1):+.1%})
-- **Position size:** {qty_text(r) if q < 1 else f'{q} shares ≈ ₹{q * r.price:,.0f} (risking ₹{risk_amt:,.0f})'}
+- **Stop-loss:** ₹{E.px(r.stop)} ({(r.stop / r.price - 1):+.1%})
+- **Target 1 (2R):** ₹{E.px(r.target1)} ({(r.target1 / r.price - 1):+.1%})
+- **Target 2 (3R):** ₹{E.px(r.target2)} ({(r.target2 / r.price - 1):+.1%})
+- **Position size:** {qty_text(r) if q <= 0 else f'{fq(q)} units ≈ ₹{q * r.price:,.0f} (risking ₹{risk_amt:,.0f})'}
 - **Exit rule:** book half at T1, move stop to entry, trail the rest with Supertrend.
 """)
         if r.signal == "SELL / EXIT":
@@ -540,7 +621,7 @@ with tab2:
                 f"Analysts: {f['recommendationKey']}" if f.get("recommendationKey") else ""] if x))
 
     st.markdown("#### Latest news on this stock")
-    sn = [] if demo else c_stock_news(pick, r.name)
+    sn = [] if demo else c_stock_news(pick, r.name, M["kind"])
     mn = [n for n in news if pick in n.get("symbols", [])]
     allnews = sorted(mn + sn, key=lambda x: x["time"] or datetime(1970, 1, 1, tzinfo=E.timezone.utc), reverse=True)[:15]
     if not allnews:
@@ -590,11 +671,11 @@ with tab4:
     edited = st.data_editor(st.session_state.hold, num_rows="dynamic", width="stretch",
                             key=f"hold_editor_{st.session_state.hold_ver}",
                             column_config={"Symbol": st.column_config.TextColumn(help="NSE symbol, e.g. TCS"),
-                                           "Buy price": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0),
-                                           "Qty": st.column_config.NumberColumn(min_value=0, step=1),
-                                           "Stop loss": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0,
+                                           "Buy price": st.column_config.NumberColumn(format=PXF, min_value=0.0),
+                                           "Qty": st.column_config.NumberColumn(min_value=0, step=0.0001 if FRAC else 1),
+                                           "Stop loss": st.column_config.NumberColumn(format=PXF, min_value=0.0,
                                                                                        help="Sell if the price falls to this level"),
-                                           "Take profit": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0,
+                                           "Take profit": st.column_config.NumberColumn(format=PXF, min_value=0.0,
                                                                                          help="Sell (or book profit) when the price reaches this level")})
     b1, b2 = st.columns(2)
     if b1.button("💾 Save holdings"):
@@ -605,7 +686,10 @@ with tab4:
     rows, missing = [], []
     extra = [str(s).strip().upper() for s in edited["Symbol"].dropna() if str(s).strip().upper() not in ind]
     if extra and not demo:
-        for s, raw in E.fetch_prices(extra).items():
+        got = E.fetch_prices(extra, suffix=M["suffix"])
+        if M["usd"] and fx:
+            got = E.to_inr(got, fx)
+        for s, raw in got.items():
             ind[s] = E.add_indicators(raw)
     for idx, h in edited.dropna(subset=["Symbol"]).iterrows():
         s = str(h["Symbol"]).strip().upper()
@@ -624,10 +708,10 @@ with tab4:
         lo, hi = float(last["Low"]), float(last["High"])
         if sl and lo <= sl:
             res.update(Action="EXIT", _px=min(sl, float(last["Open"])) if pd.notna(last["Open"]) else sl,
-                       Why=f"Your stop-loss ₹{sl:,.2f} was hit (day low ₹{lo:,.2f})" + " · " + res["Why"])
+                       Why=f"Your stop-loss ₹{E.px(sl)} was hit (day low ₹{E.px(lo)})" + " · " + res["Why"])
         elif tp and hi >= tp:
             res.update(Action="EXIT", _px=max(tp, float(last["Open"])) if pd.notna(last["Open"]) else tp,
-                       Why=f"Your take-profit ₹{tp:,.2f} was reached (day high ₹{hi:,.2f})" + " · " + res["Why"])
+                       Why=f"Your take-profit ₹{E.px(tp)} was reached (day high ₹{E.px(hi)})" + " · " + res["Why"])
         res["Stop loss"], res["Take profit"] = sl, tp
         rows.append(res)
     if missing:
@@ -646,8 +730,8 @@ with tab4:
         show = out.drop(columns=["_idx", "_px"])
         show = show[[c for c in ["Symbol", "Buy", "Qty", "LTP", "P&L %", "P&L ₹", "Stop loss", "Take profit", "Trail stop", "Action", "Why"] if c in show]]
         st.dataframe(show.style.map(color, subset=["Action"]).format(
-            {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}",
-             "Stop loss": "₹{:.2f}", "Take profit": "₹{:.2f}"}, na_rep="—"),
+            {"Buy": PXS, "LTP": PXS, "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": PXS, "Qty": fq,
+             "Stop loss": PXS, "Take profit": PXS}, na_rep="—"),
             hide_index=True, width="stretch")
 
         # ---- exit buttons (one click, no confirmation; Undo below)
@@ -658,18 +742,18 @@ with tab4:
         icon = {"EXIT": "🔴", "BOOK PARTIAL PROFIT": "🟠", "REVIEW": "🟡", "HOLD": "🟢"}
         for i, r in out.iterrows():
             c1, c2 = st.columns([4, 1])
-            c1.markdown(f"{icon.get(r['Action'], '⚪')} **{r['Symbol']}** · {r['Qty']:.0f} @ ₹{r['Buy']:,.2f} → LTP ₹{r['LTP']:,.2f} "
+            c1.markdown(f"{icon.get(r['Action'], '⚪')} **{r['Symbol']}** · {fq(r['Qty'])} @ ₹{E.px(r['Buy'])} → LTP ₹{E.px(r['LTP'])} "
                         f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action']}")
-            full = int(r["Qty"])
-            half = r["Action"] == "BOOK PARTIAL PROFIT" and full > 1
-            qty = max(1, full // 2) if half else full
-            label = f"Book profit ({qty})" if half else ("Exit now" if r["Action"] == "EXIT" else "Sell")
+            full = float(r["Qty"]) if FRAC else int(r["Qty"])
+            half = r["Action"] == "BOOK PARTIAL PROFIT" and full > (0.0002 if FRAC else 1)
+            qty = (qround(full / 2) or full) if half else full
+            label = f"Book profit ({fq(qty)})" if half else ("Exit now" if r["Action"] == "EXIT" else "Sell")
             if c2.button(label, key=f"exit_{r['_idx']}_{st.session_state.hold_ver}",
                          type="primary" if r["Action"] in ("EXIT", "BOOK PARTIAL PROFIT") else "secondary", width="stretch"):
                 px = float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"])
                 pnl = (px - r["Buy"]) * qty
                 st.session_state.last_exit = {"hold": edited.copy(), "n_closed": len(st.session_state.closed),
-                                              "text": f"{qty} {r['Symbol']} @ ₹{px:,.2f}"}
+                                              "text": f"{fq(qty)} {r['Symbol']} @ ₹{E.px(px)}"}
                 st.session_state.closed.append({
                     "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": px,
                     "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
@@ -680,7 +764,7 @@ with tab4:
                 else:
                     newh = newh.drop(index=r["_idx"])
                 set_holdings(newh)
-                st.toast(f"Sold {qty} {r['Symbol']} @ ₹{px:,.2f} (P&L ₹{pnl:,.0f}) - sell at your broker too.")
+                st.toast(f"Sold {fq(qty)} {r['Symbol']} @ ₹{E.px(px)} (P&L ₹{pnl:,.0f}) - sell at your broker too.")
                 st.rerun()
 
     le = st.session_state.get("last_exit")
@@ -703,7 +787,7 @@ with tab4:
         m2.metric("Closed trades", len(cl))
         m3.metric("Win rate", f"{wins:.0%}")
         st.dataframe(cl.iloc[::-1], hide_index=True, width="stretch", column_config={
-            "Buy": st.column_config.NumberColumn(format="₹%.2f"), "Sell": st.column_config.NumberColumn(format="₹%.2f"),
+            "Buy": st.column_config.NumberColumn(format=PXF), "Sell": st.column_config.NumberColumn(format=PXF),
             "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"), "Return %": st.column_config.NumberColumn(format="%+.1f")})
         d1, d2 = st.columns(2)
         d1.download_button("⬇️ Download closed trades CSV", cl.to_csv(index=False).encode(), "closed_trades.csv", "text/csv")
@@ -731,8 +815,8 @@ with tab4:
         per = px - r.stop
         if per <= 0:
             continue
-        q = int(min(risk_amt // per, capital * CAP_FRAC // px, cash // px))
-        if q < 1:
+        q = qround(min(risk_amt / per, capital * CAP_FRAC / px, cash / px))
+        if q <= 0:
             continue
         tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per  # take-profit always above the buy price
         sugg.append((r, q, tp))
@@ -746,34 +830,39 @@ with tab4:
             stretched = r.price > r.entry_high
             c1.markdown(
                 f"{'🆕 ' if r.fresh else ''}**{r.symbol}** {badge(r.signal)} · score {r.score:.0f}<br>"
-                f"Buy **{q}** @ **₹{r.price:,.2f}** = ₹{q * r.price:,.0f} · Stop-loss **₹{r.stop:,.2f}** "
-                f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{tp:,.2f}** "
+                f"Buy **{fq(q)}** @ **₹{E.px(r.price)}** = ₹{q * r.price:,.0f} · Stop-loss **₹{E.px(r.stop)}** "
+                f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{E.px(tp)}** "
                 f"(+₹{q * (tp - r.price):,.0f})"
-                + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{r.entry_low:,.1f}-{r.entry_high:,.1f}) - "
+                + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else ""),
                 unsafe_allow_html=True)
-            if c2.button(f"Buy {q}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
+            if c2.button(f"Buy {fq(q)}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
                 row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
                                     "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
                 set_holdings(pd.concat([edited.dropna(how="all"), row], ignore_index=True))
-                st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} · stop ₹{r.stop:,.2f} · take-profit ₹{tp:,.2f}. "
+                st.toast(f"Added {fq(q)} {r.symbol} @ ₹{E.px(r.price)} · stop ₹{E.px(r.stop)} · take-profit ₹{E.px(tp)}. "
                          "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
                 st.rerun()
 
 # ---------------------------------------------------------------- tab 6: backtest
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def c_prices_long(symbols):
-    return E.fetch_prices(list(symbols), period="5y")
+def c_prices_long(symbols, suffix=".NS", usd=False):
+    p = E.fetch_prices(list(symbols), period="5y", suffix=suffix)
+    if usd:
+        fx_ = c_fx()
+        return E.to_inr(p, fx_) if fx_ else {}
+    return p
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def c_nifty_long():
-    return E.fetch_index("^NSEI", period="5y")
+def c_bench_long(bench):
+    return E.fetch_index(bench, period="5y")
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def c_backtest(key, _prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target):
-    return E.run_backtest(_prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target)
+def c_backtest(key, _prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target, bench_name, fractional):
+    return E.run_backtest(_prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target,
+                          bench_name=bench_name, fractional=fractional)
 
 
 with tab6:
@@ -788,9 +877,9 @@ with tab6:
     max_pos = a4.slider("Max stocks held at once", 1, 20, 10 if bt_cap >= 50_000 else 3)
     b1, b2, b3, b4 = st.columns(4)
     thr = b1.slider("Buy when technical score ≥", 50, 90, 65, 5)
-    cost = b2.slider("Costs per buy/sell (%)", 0.0, 0.5, 0.15, 0.05,
+    cost = b2.slider("Costs per buy/sell (%)", 0.0, 2.0, 0.5 if M["kind"] == "crypto" else 0.15, 0.05,
                      help="Brokerage + STT + exchange charges + slippage. ~0.15% is typical for delivery trades.")
-    regime = b3.checkbox("Only buy when Nifty is above its 200-DMA", True)
+    regime = b3.checkbox(f"Only buy when {BENCH_NAME} is above its 200-DMA", True)
     target = b4.checkbox("Take profit at 3× risk", True)
 
     if st.button("▶️ Run backtest", type="primary"):
@@ -798,15 +887,16 @@ with tab6:
             bt_prices, bt_nifty = prices, nifty
         else:
             with st.spinner("Downloading 5 years of prices for every stock (first run ~1 min)…"):
-                bt_prices = c_prices_long(tuple(uni["symbol"]))
-                bt_nifty = c_nifty_long()
+                bt_prices = c_prices_long(tuple(uni["symbol"]), M["suffix"], M["usd"])
+                bt_nifty = c_bench_long(M["bench"])
         with st.spinner("Simulating every trading day…"):
-            key = (demo, index_name, len(bt_prices))
+            key = (demo, mkt, index_name, len(bt_prices))
             st.session_state.bt = c_backtest(key, bt_prices, bt_nifty, years, float(bt_cap), bt_risk,
-                                             max_pos, thr, cost, regime, target)
+                                             max_pos, thr, cost, regime, target, BENCH_NAME, FRAC)
+            st.session_state.bt_mkt = mkt
             st.session_state.bt_cap_used = bt_cap
 
-    bt = st.session_state.get("bt")
+    bt = st.session_state.get("bt") if st.session_state.get("bt_mkt") == mkt else None
     if bt is None:
         st.info("Choose your settings and press **Run backtest**.")
     elif "error" in bt:
@@ -822,16 +912,16 @@ with tab6:
             st.error("No trades were taken. Try a lower buy threshold or more capital.")
         elif n_ is not None:
             msg = (f"The strategy returned **{s_['total']:+.1%}** ({s_['cagr']:+.1%} a year) against **{n_['total']:+.1%}** "
-                   f"for simply holding the Nifty 50. Worst fall from a peak: **{s_['maxdd']:.1%}** vs {n_['maxdd']:.1%}.")
+                   f"for simply holding {BENCH_THE}. Worst fall from a peak: **{s_['maxdd']:.1%}** vs {n_['maxdd']:.1%}.")
             if beat and s_["total"] > 0:
-                st.success("✅ Made money and beat the Nifty. " + msg)
+                st.success(f"✅ Made money and beat {BENCH_THE}. " + msg)
             elif beat:
-                st.warning("⚠️ Lost money, but less than the Nifty. " + msg)
+                st.warning(f"⚠️ Lost money, but less than {BENCH_THE}. " + msg)
             else:
-                st.error("❌ Did not beat simply holding the Nifty. " + msg)
+                st.error(f"❌ Did not beat simply holding {BENCH_THE}. " + msg)
         k = st.columns(6)
         k[0].metric("Final value", f"₹{eq['Strategy'].iloc[-1]:,.0f}", f"{s_['total']:+.1%}")
-        k[1].metric("Return per year", f"{s_['cagr']:+.1%}", f"Nifty {n_['cagr']:+.1%}" if n_ else None, delta_color="off")
+        k[1].metric("Return per year", f"{s_['cagr']:+.1%}", f"{BENCH_NAME} {n_['cagr']:+.1%}" if n_ else None, delta_color="off")
         k[2].metric("Worst drawdown", f"{s_['maxdd']:.1%}")
         k[3].metric("Trades", f"{m['trades']}")
         if m["trades"]:
@@ -847,8 +937,8 @@ with tab6:
 
         fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.72, 0.28], vertical_spacing=0.04)
         fig.add_trace(go.Scatter(x=eq.index, y=eq["Strategy"], name="Strategy", line=dict(color="#0a7d3b", width=2)), 1, 1)
-        if "Nifty 50" in eq:
-            fig.add_trace(go.Scatter(x=eq.index, y=eq["Nifty 50"], name="Nifty 50 (buy & hold)",
+        if BENCH_NAME in eq:
+            fig.add_trace(go.Scatter(x=eq.index, y=eq[BENCH_NAME], name=f"{BENCH_NAME} (buy & hold)",
                                      line=dict(color="#7f8c8d", width=1.5, dash="dot")), 1, 1)
         dd = (eq["Strategy"] / eq["Strategy"].cummax() - 1) * 100
         fig.add_trace(go.Scatter(x=eq.index, y=dd, name="Drawdown %", fill="tozeroy", line=dict(color="#c0392b", width=1)), 2, 1)
@@ -882,8 +972,8 @@ with tab6:
                     lambda v: "" if pd.isna(v) else ("color:#0a7d3b" if v > 0 else "color:#c0392b")), width="stretch")
             st.markdown("**Every trade**")
             st.dataframe(tr.sort_values("Entry date", ascending=False), hide_index=True, width="stretch", height=380,
-                         column_config={"Entry": st.column_config.NumberColumn(format="₹%.2f"),
-                                        "Exit": st.column_config.NumberColumn(format="₹%.2f"),
+                         column_config={"Entry": st.column_config.NumberColumn(format=PXF),
+                                        "Exit": st.column_config.NumberColumn(format=PXF),
                                         "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"),
                                         "Return %": st.column_config.NumberColumn(format="%+.1f"),
                                         "R multiple": st.column_config.NumberColumn(format="%+.2f")})
@@ -904,6 +994,13 @@ with tab6:
 # ---------------------------------------------------------------- tab 5: method
 with tab5:
     st.markdown(f"""
+### Markets
+Switch market with the buttons at the top: **Indian stocks** (NSE), **Foreign stocks** (large US-listed companies),
+**ETFs** (listed on NSE), **Crypto** (major coins) and **Memecoins**. Each has its own signals, news, backtest and portfolio.
+Dollar prices are converted to ₹ at the latest exchange rate so everything sizes against your rupee capital.
+ETFs and coins have no company fundamentals, so their score uses technicals and news only. Crypto can be bought
+in fractions (down to 0.0001 of a coin); memecoins are very volatile - size small.
+
 ### How the signals are made
 **Overall score = {wt:.2f}×Technical + {wf:.2f}×Fundamental + {wn:.2f}×News** (normalised to 0-100), minus a penalty when the market is weak
 (Nifty below its 200-DMA or India VIX above 20). Stocks with no recent news get a smaller news weight.
