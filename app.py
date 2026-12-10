@@ -26,6 +26,10 @@ st.markdown("""
 .small{font-size:.85rem;opacity:.8}
 </style>""", unsafe_allow_html=True)
 
+# Plotly: scroll wheel zooms, drag pans, double-click resets
+CHART_CONFIG = {"scrollZoom": True, "displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
+ZOOM_HINT = "Scroll to zoom in/out · drag to move · double-click to reset"
+
 SIG_CLASS = {"STRONG BUY": "SB", "BUY": "B", "HOLD / WATCH": "H", "SELL / EXIT": "S"}
 
 
@@ -310,9 +314,11 @@ with tab2:
     fig.add_trace(go.Scatter(x=d.index, y=d["MACD"], name="MACD", line=dict(color="#2c3e50", width=1)), 3, 1)
     fig.add_trace(go.Scatter(x=d.index, y=d["MACDsig"], name="Signal", line=dict(color="#e67e22", width=1)), 3, 1)
     fig.update_layout(height=680, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
-                      legend=dict(orientation="h", y=1.02, x=0))
+                      legend=dict(orientation="h", y=1.02, x=0), dragmode="pan",
+                      uirevision=pick)  # keeps your zoom when the page auto-refreshes
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-    st.plotly_chart(fig, width="stretch")
+    st.caption(ZOOM_HINT)
+    st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
 
     p1, p2 = st.columns([1, 2])
     with p1:
@@ -533,10 +539,12 @@ with tab6:
                                      line=dict(color="#7f8c8d", width=1.5, dash="dot")), 1, 1)
         dd = (eq["Strategy"] / eq["Strategy"].cummax() - 1) * 100
         fig.add_trace(go.Scatter(x=eq.index, y=dd, name="Drawdown %", fill="tozeroy", line=dict(color="#c0392b", width=1)), 2, 1)
-        fig.update_layout(height=520, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.04, x=0))
+        fig.update_layout(height=520, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.04, x=0),
+                          dragmode="pan", uirevision="backtest")
         fig.update_yaxes(title_text="₹ value", row=1, col=1)
         fig.update_yaxes(title_text="Drawdown %", row=2, col=1)
-        st.plotly_chart(fig, width="stretch")
+        st.caption(ZOOM_HINT)
+        st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
 
         if len(tr):
             c1, c2 = st.columns([1, 2])
