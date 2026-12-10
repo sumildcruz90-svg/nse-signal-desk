@@ -138,6 +138,140 @@ def load_universe(index_name: str = "Nifty 200") -> tuple[pd.DataFrame, str]:
     return out, f"Built-in fallback list ({len(out)} stocks) - NSE list unreachable"
 
 
+# ---------------------------------------------------------------------------
+# 1b. OTHER MARKETS: foreign stocks, crypto, ETFs, memecoins
+# ---------------------------------------------------------------------------
+MARKETS = {
+    "india": {"label": "🇮🇳 Indian stocks", "suffix": ".NS", "bench": "^NSEI", "bench_name": "Nifty 50",
+              "vix": "^INDIAVIX", "vix_name": "India VIX", "usd": False, "fund": True, "kind": "stock",
+              "fractional": False, "small": False, "hours": ("Asia/Kolkata", (9, 15), (15, 30)), "news": "india"},
+    "foreign": {"label": "🌎 Foreign stocks", "suffix": "", "bench": "^GSPC", "bench_name": "S&P 500",
+                "vix": "^VIX", "vix_name": "VIX", "usd": True, "fund": True, "kind": "stock",
+                "fractional": False, "small": False, "hours": ("America/New_York", (9, 30), (16, 0)), "news": "us"},
+    "etf": {"label": "📦 ETFs", "suffix": ".NS", "bench": "^NSEI", "bench_name": "Nifty 50",
+            "vix": "^INDIAVIX", "vix_name": "India VIX", "usd": False, "fund": False, "kind": "etf",
+            "fractional": False, "small": False, "hours": ("Asia/Kolkata", (9, 15), (15, 30)), "news": "india"},
+    "crypto": {"label": "🪙 Crypto", "suffix": "", "bench": "BTC-USD", "bench_name": "Bitcoin",
+               "vix": None, "vix_name": None, "usd": True, "fund": False, "kind": "crypto",
+               "fractional": True, "small": False, "hours": None, "news": "crypto"},
+    "meme": {"label": "🐸 Memecoins", "suffix": "", "bench": "BTC-USD", "bench_name": "Bitcoin",
+             "vix": None, "vix_name": None, "usd": True, "fund": False, "kind": "crypto",
+             "fractional": False, "small": True, "hours": None, "news": "crypto"},
+}
+
+# Large US companies (Yahoo tickers). Sector is filled in from Yahoo's company data.
+US_STOCKS = [
+    ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("NVDA", "Nvidia"), ("AMZN", "Amazon"), ("GOOGL", "Alphabet"),
+    ("META", "Meta Platforms"), ("BRK-B", "Berkshire Hathaway"), ("AVGO", "Broadcom"), ("TSLA", "Tesla"),
+    ("LLY", "Eli Lilly"), ("JPM", "JPMorgan Chase"), ("V", "Visa"), ("UNH", "UnitedHealth"), ("XOM", "Exxon Mobil"),
+    ("MA", "Mastercard"), ("JNJ", "Johnson & Johnson"), ("PG", "Procter & Gamble"), ("HD", "Home Depot"),
+    ("COST", "Costco"), ("ABBV", "AbbVie"), ("MRK", "Merck"), ("CVX", "Chevron"), ("WMT", "Walmart"),
+    ("NFLX", "Netflix"), ("KO", "Coca-Cola"), ("PEP", "PepsiCo"), ("BAC", "Bank of America"), ("ADBE", "Adobe"),
+    ("CRM", "Salesforce"), ("AMD", "Advanced Micro Devices"), ("TMO", "Thermo Fisher"), ("ORCL", "Oracle"),
+    ("MCD", "McDonald's"), ("CSCO", "Cisco"), ("ACN", "Accenture"), ("ABT", "Abbott"), ("LIN", "Linde"),
+    ("DHR", "Danaher"), ("WFC", "Wells Fargo"), ("TXN", "Texas Instruments"), ("DIS", "Walt Disney"),
+    ("INTU", "Intuit"), ("PM", "Philip Morris"), ("VZ", "Verizon"), ("CMCSA", "Comcast"), ("AMGN", "Amgen"),
+    ("NEE", "NextEra Energy"), ("IBM", "IBM"), ("QCOM", "Qualcomm"), ("CAT", "Caterpillar"), ("GE", "GE Aerospace"),
+    ("UNP", "Union Pacific"), ("HON", "Honeywell"), ("SPGI", "S&P Global"), ("LOW", "Lowe's"), ("RTX", "RTX"),
+    ("BA", "Boeing"), ("GS", "Goldman Sachs"), ("AMAT", "Applied Materials"), ("ISRG", "Intuitive Surgical"),
+    ("NOW", "ServiceNow"), ("BKNG", "Booking Holdings"), ("PLD", "Prologis"), ("SBUX", "Starbucks"),
+    ("T", "AT&T"), ("DE", "Deere"), ("MS", "Morgan Stanley"), ("BLK", "BlackRock"), ("LMT", "Lockheed Martin"),
+    ("MDT", "Medtronic"), ("ADP", "ADP"), ("SYK", "Stryker"), ("GILD", "Gilead"), ("TJX", "TJX"),
+    ("MDLZ", "Mondelez"), ("ADI", "Analog Devices"), ("CVS", "CVS Health"), ("VRTX", "Vertex"), ("C", "Citigroup"),
+    ("REGN", "Regeneron"), ("CB", "Chubb"), ("SCHW", "Charles Schwab"), ("PGR", "Progressive"), ("ZTS", "Zoetis"),
+    ("CI", "Cigna"), ("MO", "Altria"), ("BX", "Blackstone"), ("SO", "Southern Company"),
+    ("PANW", "Palo Alto Networks"), ("LRCX", "Lam Research"), ("MU", "Micron"), ("UBER", "Uber"),
+    ("ABNB", "Airbnb"), ("PYPL", "PayPal"), ("SHOP", "Shopify"), ("PLTR", "Palantir"), ("COIN", "Coinbase"),
+    ("SNOW", "Snowflake"), ("INTC", "Intel"), ("F", "Ford"), ("GM", "General Motors"), ("NKE", "Nike"),
+    ("TGT", "Target"), ("TSM", "TSMC"), ("ASML", "ASML"), ("BABA", "Alibaba"), ("SONY", "Sony"),
+    ("TM", "Toyota"), ("NVO", "Novo Nordisk"), ("SAP", "SAP"), ("INFY", "Infosys ADR"), ("HDB", "HDFC Bank ADR"),
+    ("IBN", "ICICI Bank ADR"),
+]
+
+# ETFs listed on NSE (buyable from Indian brokers). Category goes in the sector column.
+INDIA_ETFS = [
+    ("NIFTYBEES", "Nippon Nifty 50 BeES", "Large cap"), ("SETFNIF50", "SBI Nifty 50 ETF", "Large cap"),
+    ("JUNIORBEES", "Nippon Nifty Next 50 BeES", "Large cap"), ("MIDCAPETF", "Mirae Nifty Midcap 150 ETF", "Mid cap"),
+    ("MOM100", "Motilal Midcap 100 ETF", "Mid cap"), ("HDFCSML250", "HDFC Nifty Smallcap 250 ETF", "Small cap"),
+    ("BANKBEES", "Nippon Nifty Bank BeES", "Sector"), ("PSUBNKBEES", "Nippon PSU Bank BeES", "Sector"),
+    ("ITBEES", "Nippon Nifty IT ETF", "Sector"), ("PHARMABEES", "Nippon Nifty Pharma ETF", "Sector"),
+    ("AUTOBEES", "Nippon Nifty Auto ETF", "Sector"), ("INFRABEES", "Nippon Nifty Infra BeES", "Sector"),
+    ("CONSUMBEES", "Nippon Nifty India Consumption ETF", "Sector"), ("CPSEETF", "CPSE ETF", "Thematic"),
+    ("MOVALUE", "Motilal Nifty 500 Value 50 ETF", "Factor"), ("NV20IETF", "ICICI Nifty 50 Value 20 ETF", "Factor"),
+    ("MON100", "Motilal Nasdaq 100 ETF", "International"), ("MAFANG", "Mirae NYSE FANG+ ETF", "International"),
+    ("MASPTOP50", "Mirae S&P 500 Top 50 ETF", "International"), ("HNGSNGBEES", "Nippon Hang Seng BeES", "International"),
+    ("GOLDBEES", "Nippon Gold BeES", "Gold & silver"), ("SILVERBEES", "Nippon Silver ETF", "Gold & silver"),
+    ("LIQUIDBEES", "Nippon Liquid BeES", "Debt / cash"), ("ICICIB22", "Bharat 22 ETF", "Thematic"),
+]
+
+CRYPTO = [
+    ("BTC-USD", "Bitcoin"), ("ETH-USD", "Ethereum"), ("BNB-USD", "BNB"), ("SOL-USD", "Solana"), ("XRP-USD", "XRP"),
+    ("ADA-USD", "Cardano"), ("AVAX-USD", "Avalanche"), ("DOT-USD", "Polkadot"), ("LINK-USD", "Chainlink"),
+    ("TRX-USD", "TRON"), ("TON11419-USD", "Toncoin"), ("LTC-USD", "Litecoin"), ("BCH-USD", "Bitcoin Cash"),
+    ("XLM-USD", "Stellar"), ("ATOM-USD", "Cosmos"), ("NEAR-USD", "NEAR Protocol"), ("UNI7083-USD", "Uniswap"),
+    ("ICP-USD", "Internet Computer"), ("FIL-USD", "Filecoin"), ("ETC-USD", "Ethereum Classic"),
+    ("HBAR-USD", "Hedera"), ("VET-USD", "VeChain"), ("ALGO-USD", "Algorand"), ("AAVE-USD", "Aave"),
+    ("INJ-USD", "Injective"), ("SUI20947-USD", "Sui"), ("APT21794-USD", "Aptos"), ("ARB11841-USD", "Arbitrum"),
+    ("OP-USD", "Optimism"), ("XMR-USD", "Monero"), ("RENDER-USD", "Render"), ("TAO22974-USD", "Bittensor"),
+]
+
+MEMECOINS = [
+    ("DOGE-USD", "Dogecoin"), ("SHIB-USD", "Shiba Inu"), ("PEPE24478-USD", "Pepe"), ("BONK-USD", "Bonk"),
+    ("WIF-USD", "dogwifhat"), ("FLOKI-USD", "Floki"), ("TRUMP35336-USD", "Official Trump"),
+    ("BRETT29743-USD", "Brett"), ("POPCAT28782-USD", "Popcat"), ("MOG27659-USD", "Mog Coin"),
+    ("NEIRO32521-USD", "Neiro"), ("PNUT33788-USD", "Peanut the Squirrel"), ("BOME29870-USD", "Book of Meme"),
+    ("TURBO24911-USD", "Turbo"), ("MEW30126-USD", "cat in a dogs world"), ("DOGS32698-USD", "DOGS"),
+]
+
+
+def load_market_universe(market: str, index_name: str = "Nifty 200") -> tuple[pd.DataFrame, str]:
+    if market == "india":
+        return load_universe(index_name)
+    if market == "foreign":
+        df = pd.DataFrame([(s, n, "Unknown") for s, n in US_STOCKS], columns=["symbol", "name", "sector"])
+        return df, f"{len(df)} large US-listed companies (prices converted to ₹)"
+    if market == "etf":
+        df = pd.DataFrame(INDIA_ETFS, columns=["symbol", "name", "sector"])
+        return df, f"{len(df)} ETFs listed on NSE"
+    lst = CRYPTO if market == "crypto" else MEMECOINS
+    df = pd.DataFrame([(s, n, "Memecoin" if market == "meme" else "Crypto") for s, n in lst],
+                      columns=["symbol", "name", "sector"])
+    what = "memecoins" if market == "meme" else "major cryptocurrencies"
+    return df, f"{len(df)} {what} (prices converted to ₹, trades 24/7)"
+
+
+def fetch_usdinr() -> float | None:
+    """Latest US dollar → rupee rate."""
+    for t in ("USDINR=X", "INR=X"):
+        df = fetch_index(t, period="1mo")
+        if df is not None and len(df):
+            v = float(df["Close"].iloc[-1])
+            if 40 < v < 200:
+                return v
+    return None
+
+
+def to_inr(prices: dict, fx: float) -> dict:
+    """Convert dollar OHLC prices to rupees at one rate (indicators are unchanged by a constant factor)."""
+    out = {}
+    for s, df in prices.items():
+        d = df.copy()
+        d[["Open", "High", "Low", "Close"]] = d[["Open", "High", "Low", "Close"]] * fx
+        out[s] = d
+    return out
+
+
+def px(v) -> str:
+    """Price with sensible decimals: 1,358.62 · 83.90 · 0.001234 (memecoins)."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(v) >= 1 or v == 0:
+        return f"{v:,.2f}"
+    return f"{v:.4g}"
+
+
 def yahoo_symbol(nse_symbol: str) -> str:
     return nse_symbol + ".NS"
 
@@ -146,12 +280,13 @@ def yahoo_symbol(nse_symbol: str) -> str:
 # 2. DATA FETCH (prices, fundamentals, news)
 # ---------------------------------------------------------------------------
 def fetch_prices(symbols: list[str], period: str = "2y", batch: int = 50,
-                 progress=None) -> dict[str, pd.DataFrame]:
-    """Daily OHLCV for NSE symbols via Yahoo Finance. Returns {symbol: df}."""
+                 progress=None, suffix: str = ".NS") -> dict[str, pd.DataFrame]:
+    """Daily OHLCV via Yahoo Finance. symbols + suffix = Yahoo ticker (".NS" for NSE, "" for US/crypto).
+    Returns {symbol: df}."""
     import yfinance as yf
 
     out: dict[str, pd.DataFrame] = {}
-    tickers = [yahoo_symbol(s) for s in symbols]
+    tickers = [s + suffix for s in symbols]
     for i in range(0, len(tickers), batch):
         chunk = tickers[i:i + batch]
         try:
@@ -170,7 +305,7 @@ def fetch_prices(symbols: list[str], period: str = "2y", batch: int = 50,
                         df = data.copy()
                     df = df.dropna(subset=["Close"])
                     if len(df) >= 60:
-                        out[t[:-3]] = df[["Open", "High", "Low", "Close", "Volume"]]
+                        out[t[:len(t) - len(suffix)] if suffix else t] = df[["Open", "High", "Low", "Close", "Volume"]]
                 except Exception:
                     continue
         if progress:
@@ -195,21 +330,21 @@ FUND_KEYS = ["shortName", "longName", "sector", "industry", "marketCap", "traili
              "recommendationKey", "trailingEps", "bookValue", "currentPrice"]
 
 
-def _one_fundamental(sym: str) -> tuple[str, dict]:
+def _one_fundamental(sym: str, suffix: str = ".NS") -> tuple[str, dict]:
     import yfinance as yf
     for attempt in range(2):
         try:
-            info = yf.Ticker(yahoo_symbol(sym)).info or {}
+            info = yf.Ticker(sym + suffix).info or {}
             return sym, {k: info.get(k) for k in FUND_KEYS}
         except Exception:
             time.sleep(1 + attempt)
     return sym, {}
 
 
-def fetch_fundamentals(symbols: list[str], workers: int = 8, progress=None) -> dict[str, dict]:
+def fetch_fundamentals(symbols: list[str], workers: int = 8, progress=None, suffix: str = ".NS") -> dict[str, dict]:
     out: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_one_fundamental, s) for s in symbols]
+        futs = [ex.submit(_one_fundamental, s, suffix) for s in symbols]
         for n, f in enumerate(as_completed(futs), 1):
             s, d = f.result()
             out[s] = d
@@ -251,10 +386,29 @@ def _parse_feed(source: str, url: str) -> list[dict]:
     return items
 
 
-def fetch_market_news() -> list[dict]:
+FEEDS_BY_MARKET = {
+    "india": MARKET_FEEDS,
+    "us": {
+        "CNBC Markets": "https://www.cnbc.com/id/100003114/device/rss/rss.html",
+        "CNBC Investing": "https://www.cnbc.com/id/15839069/device/rss/rss.html",
+        "MarketWatch": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+        "Yahoo Finance": "https://finance.yahoo.com/news/rssindex",
+        "Investing.com": "https://www.investing.com/rss/news_25.rss",
+    },
+    "crypto": {
+        "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+        "Cointelegraph": "https://cointelegraph.com/rss",
+        "Decrypt": "https://decrypt.co/feed",
+        "The Block": "https://www.theblock.co/rss.xml",
+        "Bitcoin Magazine": "https://bitcoinmagazine.com/.rss/full/",
+    },
+}
+
+
+def fetch_market_news(feeds: dict | None = None) -> list[dict]:
     items: list[dict] = []
     with ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(lambda kv: _parse_feed(*kv), MARKET_FEEDS.items()):
+        for res in ex.map(lambda kv: _parse_feed(*kv), (feeds or MARKET_FEEDS).items()):
             items.extend(res)
     seen, uniq = set(), []
     for it in sorted(items, key=lambda x: x["time"] or datetime(1970, 1, 1, tzinfo=timezone.utc),
@@ -268,10 +422,11 @@ def fetch_market_news() -> list[dict]:
     return uniq
 
 
-def fetch_stock_news(symbol: str, name: str) -> list[dict]:
-    """Google News RSS search for one stock (last ~7 days)."""
+def fetch_stock_news(symbol: str, name: str, kind: str = "stock") -> list[dict]:
+    """Google News RSS search for one stock / ETF / coin (last ~7 days)."""
     from urllib.parse import quote_plus
-    q = quote_plus(f'"{clean_name(name) or symbol}" share OR stock when:7d')
+    words = {"stock": "share OR stock", "etf": "ETF", "crypto": "crypto OR coin OR token"}.get(kind, "share OR stock")
+    q = quote_plus(f'"{clean_name(name) or symbol}" {words} when:7d')
     url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
     items = _parse_feed("Google News", url)
     for it in items:
@@ -359,6 +514,9 @@ def build_alias_map(universe: pd.DataFrame) -> list[tuple[re.Pattern, str]]:
             pairs[nm] = sym
         if re.fullmatch(r"[A-Z]{3,}", sym):
             pairs[sym] = sym
+        base = re.sub(r"\d+$", "", sym.split("-")[0])          # BTC-USD → BTC, PEPE24478-USD → PEPE
+        if base != sym and re.fullmatch(r"[A-Z]{3,}", base):
+            pairs[base] = sym
     syms = set(universe["symbol"])
     for k, v in NEWS_ALIASES.items():
         if v in syms:
@@ -516,7 +674,7 @@ def _f(x):
         return None
 
 
-def score_technical(df: pd.DataFrame, bench: pd.Series | None) -> tuple[float, list[str]]:
+def score_technical(df: pd.DataFrame, bench: pd.Series | None, bench_name: str = "Nifty") -> tuple[float, list[str]]:
     r = df.iloc[-1]
     s, why = 50.0, []
 
@@ -532,7 +690,7 @@ def score_technical(df: pd.DataFrame, bench: pd.Series | None) -> tuple[float, l
         add(5 if r["SMA50"] > r["SMA200"] else -5, "50-DMA " + ("above 200-DMA (golden-cross zone)" if r["SMA50"] > r["SMA200"] else "below 200-DMA (death-cross zone)"))
     add(5 if c > r["EMA20"] else -5, f"Price {'above' if c > r['EMA20'] else 'below'} 20-day EMA (short-term trend)")
 
-    add(8 if r["STdir"] == 1 else -8, f"Supertrend {'bullish' if r['STdir'] == 1 else 'bearish'} (line ₹{r['ST']:.1f})")
+    add(8 if r["STdir"] == 1 else -8, f"Supertrend {'bullish' if r['STdir'] == 1 else 'bearish'} (line ₹{px(r['ST'])})")
     if df["STdir"].iloc[-5:].nunique() > 1:
         add(4 if r["STdir"] == 1 else -4, "Supertrend flipped in the last 5 sessions")
 
@@ -575,9 +733,9 @@ def score_technical(df: pd.DataFrame, bench: pd.Series | None) -> tuple[float, l
             rs_bench = b.iloc[-1] / b.iloc[-63] - 1
             diff = (rs_stock - rs_bench) * 100
             if diff > 5:
-                add(5, f"Outperformed Nifty by {diff:.0f}% over 3 months")
+                add(5, f"Outperformed {bench_name} by {diff:.0f}% over 3 months")
             elif diff < -5:
-                add(-5, f"Underperformed Nifty by {-diff:.0f}% over 3 months")
+                add(-5, f"Underperformed {bench_name} by {-diff:.0f}% over 3 months")
         except Exception:
             pass
     return max(0.0, min(100.0, s)), why
@@ -643,11 +801,11 @@ def trade_plan(df: pd.DataFrame) -> dict:
     c, a, ema = float(r["Close"]), float(r["ATR"]), float(r["EMA20"])
     if c > ema + 1.0 * a:
         lo, hi = ema, ema + 0.5 * a
-        note = f"Extended - wait for pullback to ₹{lo:.1f}-{hi:.1f} (20-EMA zone)"
+        note = f"Extended - wait for pullback to ₹{px(lo)}-{px(hi)} (20-EMA zone)"
         entry = (lo + hi) / 2
     else:
         lo, hi = c - 0.5 * a, c
-        note = f"Buy zone ₹{lo:.1f}-{hi:.1f}"
+        note = f"Buy zone ₹{px(lo)}-{px(hi)}"
         entry = c
     stop = entry - 2.0 * a
     if r["STdir"] == 1 and pd.notna(r["ST"]) and entry - 3 * a < r["ST"] < entry - a:
@@ -671,7 +829,8 @@ def decide(score, tech, df) -> str:
     return "HOLD / WATCH"
 
 
-def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None) -> dict:
+def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None,
+                  bench_name: str = "Nifty", vix_name: str = "India VIX") -> dict:
     reg = {"label": "Unknown", "penalty": 0.0, "notes": []}
     if nifty is not None and len(nifty) > 200:
         c = nifty["Close"]
@@ -683,7 +842,7 @@ def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None) -> dict:
             reg["label"] = "Bullish"
         elif last < s200 and s50 < s200:
             reg["label"], reg["penalty"] = "Bearish", 6.0
-            reg["notes"].append("Nifty below its 200-DMA: be selective, smaller positions")
+            reg["notes"].append(f"{bench_name} below its 200-DMA: be selective, smaller positions")
         else:
             reg["label"], reg["penalty"] = "Sideways", 2.0
     if vix is not None and len(vix):
@@ -691,7 +850,7 @@ def market_regime(nifty: pd.DataFrame | None, vix: pd.DataFrame | None) -> dict:
         reg["vix"] = v
         if v > 20:
             reg["penalty"] += 3
-            reg["notes"].append(f"India VIX {v:.1f}: high volatility, use wider stops / smaller size")
+            reg["notes"].append(f"{vix_name} {v:.1f}: high volatility, use wider stops / smaller size")
     return reg
 
 
@@ -717,7 +876,7 @@ def signal_start(sig: pd.Series) -> tuple[object, int]:
 
 def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
             nifty: pd.DataFrame | None = None, regime: dict | None = None,
-            weights=(0.5, 0.3, 0.2)) -> tuple[list[Result], dict]:
+            weights=(0.5, 0.3, 0.2), use_fund: bool = True, bench_name: str = "Nifty") -> tuple[list[Result], dict]:
     regime = regime or {"penalty": 0.0}
     bench = nifty["Close"] if nifty is not None else None
     meta = universe.set_index("symbol").to_dict("index")
@@ -730,19 +889,24 @@ def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
     sector_pe = {k: float(np.median(v)) for k, v in pe_by_sector.items() if len(v) >= 3}
 
     wt, wf, wn = weights
+    if not use_fund:
+        wf = 0.0  # ETFs and crypto have no company fundamentals
     results, ind = [], {}
     for sym, raw in prices.items():
         try:
             df = add_indicators(raw)
             ind[sym] = df
             f = funds.get(sym, {})
-            t_s, t_why = score_technical(df, bench)
-            f_s, f_why = score_fundamental(f, sector_pe)
+            t_s, t_why = score_technical(df, bench, bench_name)
+            if use_fund:
+                f_s, f_why = score_fundamental(f, sector_pe)
+            else:
+                f_s, f_why = 50.0, ["Not used for this market (no company fundamentals)"]
             n_raw, n_cnt, n_items = news_score_for(sym, news)
             n_s = 50 + 50 * n_raw
             n_why = [f"{n_cnt} headline(s), avg sentiment {n_raw:+.2f}"] if n_cnt else ["No recent stock-specific news (neutral)"]
             w_n = wn if n_cnt else wn * 0.3
-            score = (wt * t_s + wf * f_s + w_n * n_s) / (wt + wf + w_n) - regime.get("penalty", 0)
+            score = (wt * t_s + wf * f_s + w_n * n_s) / max(wt + wf + w_n, 1e-9) - regime.get("penalty", 0)
             if n_raw < -0.35 and n_cnt >= 2:
                 score -= 5
                 n_why.append("-5  Strongly negative news flow")
@@ -750,7 +914,7 @@ def analyse(universe: pd.DataFrame, prices: dict, funds: dict, news: list[dict],
             sig = decide(score, t_s, df)
             # signal history (price-based parts change daily; fundamentals/news held at today's values)
             t_ser = tech_score_series(df.iloc[-300:], bench)
-            s_ser = (wt * t_ser + wf * f_s + w_n * n_s) / (wt + wf + w_n) - regime.get("penalty", 0)
+            s_ser = (wt * t_ser + wf * f_s + w_n * n_s) / max(wt + wf + w_n, 1e-9) - regime.get("penalty", 0)
             if n_raw < -0.35 and n_cnt >= 2:
                 s_ser = s_ser - 5
             sig_ser = decide_series(s_ser, t_ser, df.iloc[-300:])
@@ -930,7 +1094,7 @@ def exit_check(sym: str, buy: float, qty: float, df: pd.DataFrame, res: Result |
     if pnl <= -max_loss:
         flag("EXIT", f"Loss {pnl:.1%} hit your max-loss limit of {max_loss:.0%}")
     if c < r["Chandelier"]:
-        flag("EXIT", f"Closed below trailing stop ₹{r['Chandelier']:.1f} (22-day high - 3xATR)")
+        flag("EXIT", f"Closed below trailing stop ₹{px(r['Chandelier'])} (22-day high - 3xATR)")
     if r["STdir"] == -1 and df["STdir"].iloc[-3:].min() == -1 and df["STdir"].iloc[-6] == 1:
         flag("EXIT", "Supertrend turned bearish recently")
     elif r["STdir"] == -1:
@@ -946,7 +1110,7 @@ def exit_check(sym: str, buy: float, qty: float, df: pd.DataFrame, res: Result |
     if res is not None and res.signal == "SELL / EXIT":
         flag("EXIT" if pnl < 0 else "REVIEW", f"Model signal is SELL (score {res.score:.0f})")
     if not alerts:
-        alerts.append(f"Trend intact. Trail stop at ₹{trail:.1f}")
+        alerts.append(f"Trend intact. Trail stop at ₹{px(trail)}")
     return {"Symbol": sym, "Buy": buy, "Qty": qty, "LTP": c, "P&L %": pnl * 100,
             "P&L ₹": (c - buy) * qty, "Trail stop": trail, "Action": action,
             "Why": " · ".join(alerts)}
@@ -994,7 +1158,8 @@ def tech_score_series(df: pd.DataFrame, bench: pd.Series | None = None) -> pd.Se
 def run_backtest(prices: dict, nifty: pd.DataFrame | None, years: float = 2.0,
                  capital: float = 500_000, risk_pct: float = 1.0, max_pos: int = 10,
                  buy_thr: float = 65, cost_pct: float = 0.15, use_regime: bool = True,
-                 use_target: bool = True, small_cap_full: bool = True) -> dict:
+                 use_target: bool = True, small_cap_full: bool = True, bench_name: str = "Nifty 50",
+                 fractional: bool = False) -> dict:
     """
     Simulates the app's technical rules day by day:
       * signal at a day's close  -> order at next day's open
@@ -1081,9 +1246,10 @@ def run_backtest(prices: dict, nifty: pd.DataFrame | None, years: float = 2.0,
             R = entry - stop
             if R <= 0:
                 continue
-            qty = int(equity_prev * risk_pct / 100 // R)
-            qty = min(qty, int(min(equity_prev * cap_frac, cash) // (entry * (1 + cost))))
-            if qty < 1:
+            qty = equity_prev * risk_pct / 100 / R
+            qty = min(qty, min(equity_prev * cap_frac, cash) / (entry * (1 + cost)))
+            qty = math.floor(qty * 1e4) / 1e4 if fractional else int(qty)
+            if qty <= 0 or (not fractional and qty < 1):
                 skipped_afford += 1
                 continue
             cin = qty * entry * (1 + cost)
@@ -1123,11 +1289,11 @@ def run_backtest(prices: dict, nifty: pd.DataFrame | None, years: float = 2.0,
     eq = pd.DataFrame(curve, columns=["Date", "Strategy", "Positions"]).set_index("Date")
     if bench is not None:
         b = bench.reindex(eq.index).ffill()
-        eq["Nifty 50"] = capital * b / b.iloc[0]
+        eq[bench_name] = capital * b / b.iloc[0]
     tr = pd.DataFrame(trades)
-    return {"equity": eq, "trades": tr, "metrics": backtest_metrics(eq, tr, capital),
+    return {"equity": eq, "trades": tr, "metrics": backtest_metrics(eq, tr, capital, bench_name),
             "skipped_afford": skipped_afford, "universe": len(syms),
-            "affordable": int(np.nansum(C[first] <= capital * cap_frac))}
+            "affordable": int(len(syms) if fractional else np.nansum(C[first] <= capital * cap_frac))}
 
 
 def _stats(series: pd.Series, capital: float) -> dict:
@@ -1140,10 +1306,10 @@ def _stats(series: pd.Series, capital: float) -> dict:
     return {"total": total, "cagr": cagr, "maxdd": dd, "sharpe": sharpe}
 
 
-def backtest_metrics(eq: pd.DataFrame, tr: pd.DataFrame, capital: float) -> dict:
+def backtest_metrics(eq: pd.DataFrame, tr: pd.DataFrame, capital: float, bench_name: str = "Nifty 50") -> dict:
     m = {"strategy": _stats(eq["Strategy"], capital)}
-    if "Nifty 50" in eq:
-        m["nifty"] = _stats(eq["Nifty 50"], capital)
+    if bench_name in eq:
+        m["nifty"] = _stats(eq[bench_name], capital)
     if len(tr):
         wins, losses = tr[tr["P&L ₹"] > 0], tr[tr["P&L ₹"] <= 0]
         gp, gl = wins["P&L ₹"].sum(), -losses["P&L ₹"].sum()
@@ -1161,9 +1327,11 @@ def backtest_metrics(eq: pd.DataFrame, tr: pd.DataFrame, capital: float) -> dict
 # ---------------------------------------------------------------------------
 # 8. DEMO DATA (offline testing)
 # ---------------------------------------------------------------------------
-def make_demo(n: int = 200, days: int = 500, seed: int = 7):
+def make_demo(n: int = 200, days: int = 500, seed: int = 7, market: str = "india"):
     rng = np.random.default_rng(seed)
     syms = list(dict.fromkeys(FALLBACK_SYMBOLS))[:n]
+    if market != "india":
+        syms = load_market_universe(market)[0]["symbol"].tolist()
     sectors = ["Financial Services", "Information Technology", "Healthcare", "Capital Goods",
                "Automobile and Auto Components", "Fast Moving Consumer Goods", "Metals & Mining",
                "Oil Gas & Consumable Fuels", "Power", "Construction Materials"]
@@ -1174,7 +1342,12 @@ def make_demo(n: int = 200, days: int = 500, seed: int = 7):
         drift = rng.normal(0.0004, 0.0009)
         beta = rng.uniform(0.6, 1.4)
         ret = beta * np.diff(np.r_[0, mkt]) + rng.normal(drift, 0.015, days)
-        close = rng.uniform(80, 4000) * np.exp(np.cumsum(ret))
+        lo_hi = {"india": (80, 4000), "foreign": (1500, 40000), "etf": (20, 600),
+                 "crypto": (5, 8_000_000), "meme": (0.00005, 50)}.get(market, (80, 4000))
+        start = float(np.exp(rng.uniform(np.log(lo_hi[0]), np.log(lo_hi[1]))))
+        vol_d = 0.035 if market in ("crypto", "meme") else 0.015
+        ret = beta * np.diff(np.r_[0, mkt]) + rng.normal(drift, vol_d, days)
+        close = start * np.exp(np.cumsum(ret))
         hi = close * (1 + np.abs(rng.normal(0, 0.008, days)))
         lo = close * (1 - np.abs(rng.normal(0, 0.008, days)))
         op = (hi + lo) / 2
@@ -1188,6 +1361,10 @@ def make_demo(n: int = 200, days: int = 500, seed: int = 7):
                     "currentPrice": float(close[-1]), "targetMeanPrice": float(close[-1] * rng.uniform(0.85, 1.3))}
     uni = pd.DataFrame({"symbol": syms, "name": [s.title() for s in syms],
                         "sector": [sectors[i % len(sectors)] for i in range(len(syms))]})
+    if market != "india":
+        uni = load_market_universe(market)[0]
+        if market == "foreign":
+            uni["sector"] = [sectors[i % len(sectors)] for i in range(len(uni))]
     nifty = pd.DataFrame({"Close": 24000 * np.exp(mkt)}, index=idx)
     now = datetime.now(timezone.utc)
     heads = [("{s} bags large order, shares surge", 1), ("{s} Q2 profit jumps 30%, beats estimates", 1),
