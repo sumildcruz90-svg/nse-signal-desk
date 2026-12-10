@@ -395,23 +395,36 @@ with tab4:
             st.session_state.hold = pd.read_csv(HOLD_FILE)
         except Exception:
             st.session_state.hold = pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
+    HCOLS = ["Symbol", "Buy price", "Qty", "Stop loss", "Take profit"]
+
+    def norm_hold(dfh):
+        """Make sure holdings have every column (older CSVs have no stop-loss / take-profit)."""
+        dfh = dfh.copy()
+        for c in HCOLS:
+            if c not in dfh.columns:
+                dfh[c] = np.nan
+        for c in HCOLS[1:]:
+            dfh[c] = pd.to_numeric(dfh[c], errors="coerce")
+        return dfh[HCOLS]
+
+    st.session_state.hold = norm_hold(st.session_state.hold)
     st.session_state.setdefault("closed", [])
     st.session_state.setdefault("hold_ver", 0)
     st.session_state.setdefault("pending_exit", None)
 
     def set_holdings(dfh):
         """Replace holdings and reset the editor so its old edits don't re-apply."""
-        st.session_state.hold = dfh.reset_index(drop=True)
+        st.session_state.hold = norm_hold(dfh).reset_index(drop=True)
         st.session_state.hold_ver += 1
         try:
             st.session_state.hold.to_csv(HOLD_FILE, index=False)
         except Exception:
             pass
 
-    up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty)", type="csv")
+    up = st.file_uploader("…or upload holdings CSV (columns: Symbol, Buy price, Qty; optional Stop loss, Take profit)", type="csv")
     if up is not None and st.session_state.get("_last_upload") != up.file_id:
         try:
-            set_holdings(pd.read_csv(up)[["Symbol", "Buy price", "Qty"]])
+            set_holdings(pd.read_csv(up))
             st.session_state["_last_upload"] = up.file_id
         except Exception:
             st.error("CSV needs columns: Symbol, Buy price, Qty")
@@ -419,7 +432,11 @@ with tab4:
                             key=f"hold_editor_{st.session_state.hold_ver}",
                             column_config={"Symbol": st.column_config.TextColumn(help="NSE symbol, e.g. TCS"),
                                            "Buy price": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0),
-                                           "Qty": st.column_config.NumberColumn(min_value=0, step=1)})
+                                           "Qty": st.column_config.NumberColumn(min_value=0, step=1),
+                                           "Stop loss": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0,
+                                                                                       help="Sell if the price falls to this level"),
+                                           "Take profit": st.column_config.NumberColumn(format="₹%.2f", min_value=0.0,
+                                                                                         help="Sell (or book profit) when the price reaches this level")})
     b1, b2 = st.columns(2)
     if b1.button("💾 Save holdings"):
         set_holdings(edited)
@@ -440,7 +457,20 @@ with tab4:
         if s not in ind or buy <= 0 or qn <= 0:
             missing.append(s)
             continue
-        rows.append({**E.exit_check(s, buy, qn, ind[s], by_sym.get(s), max_loss, target_gain), "_idx": idx})
+        res = {**E.exit_check(s, buy, qn, ind[s], by_sym.get(s), max_loss, target_gain), "_idx": idx, "_px": np.nan}
+        sl, tp = h.get("Stop loss"), h.get("Take profit")
+        sl = float(sl) if pd.notna(sl) and float(sl) > 0 else None
+        tp = float(tp) if pd.notna(tp) and float(tp) > 0 else None
+        last = ind[s].iloc[-1]
+        lo, hi = float(last["Low"]), float(last["High"])
+        if sl and lo <= sl:
+            res.update(Action="EXIT", _px=min(sl, float(last["Open"])) if pd.notna(last["Open"]) else sl,
+                       Why=f"Your stop-loss ₹{sl:,.2f} was hit (day low ₹{lo:,.2f})" + " · " + res["Why"])
+        elif tp and hi >= tp:
+            res.update(Action="EXIT", _px=max(tp, float(last["Open"])) if pd.notna(last["Open"]) else tp,
+                       Why=f"Your take-profit ₹{tp:,.2f} was reached (day high ₹{hi:,.2f})" + " · " + res["Why"])
+        res["Stop loss"], res["Take profit"] = sl, tp
+        rows.append(res)
     if missing:
         st.warning("No data for: " + ", ".join(missing))
     if rows:
@@ -454,8 +484,11 @@ with tab4:
         def color(v):
             return {"EXIT": "background-color:#c0392b;color:white", "BOOK PARTIAL PROFIT": "background-color:#f39c12;color:black",
                     "REVIEW": "background-color:#f7dc6f;color:black", "HOLD": "background-color:#27ae60;color:white"}.get(v, "")
-        st.dataframe(out.drop(columns="_idx").style.map(color, subset=["Action"]).format(
-            {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}"}),
+        show = out.drop(columns=["_idx", "_px"])
+        show = show[[c for c in ["Symbol", "Buy", "Qty", "LTP", "P&L %", "P&L ₹", "Stop loss", "Take profit", "Trail stop", "Action", "Why"] if c in show]]
+        st.dataframe(show.style.map(color, subset=["Action"]).format(
+            {"Buy": "₹{:.2f}", "LTP": "₹{:.2f}", "P&L %": "{:+.2f}%", "P&L ₹": "₹{:,.0f}", "Trail stop": "₹{:.1f}", "Qty": "{:.0f}",
+             "Stop loss": "₹{:.2f}", "Take profit": "₹{:.2f}"}, na_rep="—"),
             hide_index=True, width="stretch")
 
         # ---- exit buttons
@@ -486,7 +519,8 @@ with tab4:
                     full = int(r["Qty"])
                     qty = q1.number_input("Quantity to sell", 1, full, max(1, full // 2) if pe["half"] else full,
                                           key=f"exit_qty_{pe['idx']}")
-                    px = q2.number_input("Sell price (₹)", 0.01, value=round(float(r["LTP"]), 2), step=0.05,
+                    px0 = float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"])
+                    px = q2.number_input("Sell price (₹)", 0.01, value=round(px0, 2), step=0.05,
                                          key=f"exit_px_{pe['idx']}", help="Defaults to the latest price - change it to your actual fill.")
                     pnl = (px - r["Buy"]) * qty
                     st.write(f"Sell **{qty}** of {full} {r['Symbol']} at **₹{px:,.2f}** → realised P&L "
@@ -496,7 +530,7 @@ with tab4:
                         st.session_state.closed.append({
                             "Symbol": r["Symbol"], "Qty": qty, "Buy": float(r["Buy"]), "Sell": float(px),
                             "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
-                            "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": r["Action"]})
+                            "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": str(r["Why"]).split(" · ")[0]})
                         newh = edited.copy()
                         left = full - qty
                         if left > 0:
@@ -539,7 +573,8 @@ with tab4:
         invested = 0.0
     cash = max(0.0, capital - invested)
     st.caption(f"Sized for your ₹{capital:,.0f} capital and {risk_pct:g}% risk per trade · ₹{invested:,.0f} already invested · "
-               f"**₹{cash:,.0f} available**. New-today signals first. **Buy adds the stock to your holdings here - "
+               f"**₹{cash:,.0f} available**. New-today signals first. Buy also sets the stop-loss and take-profit (2× risk) "
+               "in your holdings - change them there any time. **Buy adds the stock to your holdings here - "
                "it does not place an order at your broker**, so buy it in Groww / Upstox too.")
     sugg = []
     for r in sorted([r for r in results if r.signal in ("STRONG BUY", "BUY") and r.symbol not in held],
@@ -551,26 +586,30 @@ with tab4:
         q = int(min(risk_amt // per, capital * CAP_FRAC // px, cash // px))
         if q < 1:
             continue
-        sugg.append((r, q))
+        tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per  # take-profit always above the buy price
+        sugg.append((r, q, tp))
         if len(sugg) == 5:
             break
     if not sugg:
         st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
-    for r, q in sugg:
+    for r, q, tp in sugg:
         with st.container(border=True):
             c1, c2 = st.columns([4, 1])
             stretched = r.price > r.entry_high
             c1.markdown(
                 f"{'🆕 ' if r.fresh else ''}**{r.symbol}** {badge(r.signal)} · score {r.score:.0f}<br>"
-                f"Buy **{q}** @ **₹{r.price:,.2f}** = ₹{q * r.price:,.0f} · Stop ₹{r.stop:,.1f} "
-                f"(risk ₹{q * (r.price - r.stop):,.0f}) · Targets ₹{r.target1:,.1f} / ₹{r.target2:,.1f}"
+                f"Buy **{q}** @ **₹{r.price:,.2f}** = ₹{q * r.price:,.0f} · Stop-loss **₹{r.stop:,.2f}** "
+                f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{tp:,.2f}** "
+                f"(+₹{q * (tp - r.price):,.0f})"
                 + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{r.entry_low:,.1f}-{r.entry_high:,.1f}) - "
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else ""),
                 unsafe_allow_html=True)
             if c2.button(f"Buy {q}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
-                row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q]})
+                row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [round(float(r.price), 2)], "Qty": [q],
+                                    "Stop loss": [round(float(r.stop), 2)], "Take profit": [round(float(tp), 2)]})
                 set_holdings(pd.concat([edited.dropna(how="all"), row], ignore_index=True))
-                st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} to your holdings - buy it at your broker too.")
+                st.toast(f"Added {q} {r.symbol} @ ₹{r.price:,.2f} · stop ₹{r.stop:,.2f} · take-profit ₹{tp:,.2f}. "
+                         "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
                 st.rerun()
 
 # ---------------------------------------------------------------- tab 6: backtest
