@@ -800,6 +800,27 @@ UPSTOX_API = "https://api.upstox.com/v2"
 def broker_funds(broker: str, token: str) -> tuple[float, dict]:
     """Money available to buy shares, read from the broker. Returns (amount, raw details).
     Read-only: this only asks for the balance and never places orders."""
+    if broker == "Angel One":
+        # token is the logged-in SmartConnect session from angel_login()
+        if token is None or isinstance(token, str):
+            raise BrokerError("Log in to Angel One first.")
+        try:
+            r = token.rmsLimit() or {}
+        except Exception as e:
+            raise BrokerError(f"Could not reach Angel One ({type(e).__name__}).")
+        if not r.get("status"):
+            msg = r.get("message") or "request failed"
+            if "token" in str(msg).lower() or "session" in str(msg).lower():
+                msg = "Session expired - Angel One logins last until midnight, log in again."
+            raise BrokerError(f"Angel One: {msg}")
+        data = r.get("data") or {}
+        bal = data.get("availablecash")
+        if bal in (None, ""):
+            bal = data.get("net")
+        try:
+            return float(bal), data
+        except (TypeError, ValueError):
+            raise BrokerError("Angel One did not return an available balance.")
     token = (token or "").strip()
     if not token:
         raise BrokerError("Paste your access token first.")
@@ -841,7 +862,29 @@ def broker_funds(broker: str, token: str) -> tuple[float, dict]:
         if bal is None:
             raise BrokerError("Groww did not return an available balance.")
         return float(bal), d
-    raise BrokerError("Choose Groww or Upstox.")
+    raise BrokerError("Choose Groww, Upstox or Angel One.")
+
+
+def angel_login(api_key: str, client_id: str, mpin: str, totp: str):
+    """Log in to Angel One SmartAPI (MPIN + 6-digit authenticator code). Returns the session object.
+    Nothing is stored here; the session lasts until midnight."""
+    api_key, client_id, mpin, totp = (str(x or "").strip() for x in (api_key, client_id, mpin, totp))
+    if not all((api_key, client_id, mpin, totp)):
+        raise BrokerError("Fill in API key, client ID, MPIN and the 6-digit code.")
+    if not (totp.isdigit() and len(totp) == 6):
+        raise BrokerError("The authenticator code must be the current 6-digit number.")
+    try:
+        from SmartApi import SmartConnect
+    except Exception:
+        raise BrokerError("The smartapi-python package is not installed.")
+    try:
+        obj = SmartConnect(api_key=api_key)
+        d = obj.generateSession(client_id, mpin, totp) or {}
+    except Exception as e:
+        raise BrokerError(f"Could not reach Angel One ({type(e).__name__}).")
+    if not d.get("status"):
+        raise BrokerError("Angel One login failed: " + str(d.get("message") or "check your details and try a fresh code"))
+    return obj
 
 
 def upstox_login_url(api_key: str, redirect_uri: str, state: str = "nse") -> str:
