@@ -13,6 +13,7 @@ Settings come from environment variables (GitHub secrets / variables):
   MARKETS                                optional - force which markets to check now (manual runs)
   SCHEDULE                               set by the workflow: which timetable fired
   TEST                                   "true" -> always send a short summary
+It also keeps the live TRACK RECORD (every new BUY signal, scored later) and sends a DAILY SUMMARY at ~4:10 PM IST.
 Educational tool, not investment advice. Read-only: nothing here places orders.
 """
 from __future__ import annotations
@@ -32,12 +33,14 @@ import extras as X
 CACHE = ".alert_cache"
 STATE = os.path.join(CACHE, "state.json")
 FUND_CACHE = os.path.join(CACHE, "fundamentals.json")
+TRACK = os.path.join(CACHE, "track.json")
 ALL = list(E.MARKETS)
 SCHEDULES = {                       # cron line in the workflow -> markets it is for
     "*/30 3-10 * * 1-5": ["india", "etf"],
     "15 14-21 * * 1-5": ["foreign"],
     "45 */2 * * *": ["crypto", "meme"],
 }
+SUMMARY = "40 10 * * 1-5"           # 4:10 PM IST, Mon-Fri: the daily summary
 
 
 def esc(x) -> str:
@@ -53,7 +56,7 @@ def is_open(mkt: str, now: datetime) -> bool:
     t = now.astimezone(ZoneInfo(tz))
     close = t.replace(hour=end[0], minute=end[1], second=0, microsecond=0) + timedelta(minutes=45)
     opn = t.replace(hour=start[0], minute=start[1], second=0, microsecond=0)
-    return t.weekday() < 5 and opn <= t <= close
+    return t.weekday() < 5 and not X.is_holiday(mkt, t.date()) and opn <= t <= close
 
 
 def load_json(path, default):
@@ -131,6 +134,41 @@ def holding_alerts(mkt, hold: pd.DataFrame, ind: dict, by_sym: dict) -> list[tup
     return out
 
 
+def summary_lines(mkt, hold: pd.DataFrame, ind: dict, results, track: list) -> list[str]:
+    """Daily summary for one market: holdings value and today's change, closest stop, new signals, track record."""
+    M = E.MARKETS[mkt]
+    out, val, prev, cost, near = [], 0.0, 0.0, 0.0, []
+    for _, h in hold.iterrows():
+        s = str(h.get("Symbol") or "").strip().upper()
+        try:
+            buy, qty = float(h.get("Buy price")), float(h.get("Qty"))
+        except (TypeError, ValueError):
+            continue
+        if s not in ind or not buy > 0 or not qty > 0:
+            continue
+        c = ind[s]["Close"]
+        val += float(c.iloc[-1]) * qty
+        prev += float(c.iloc[-2]) * qty
+        cost += buy * qty
+        sl = pd.to_numeric(h.get("Stop loss"), errors="coerce")
+        if pd.notna(sl) and sl > 0:
+            near.append((float(c.iloc[-1]) / sl - 1, s))
+    if cost:
+        out.append(f"💼 Holdings ₹{val:,.0f} · today {val - prev:+,.0f} ({(val / prev - 1) * 100 if prev else 0:+.1f}%) · "
+                   f"total {val - cost:+,.0f} ({(val / cost - 1) * 100:+.1f}%)")
+        if near:
+            d, s = min(near)
+            out.append(f"🛑 Closest to its stop-loss: <b>{esc(s)}</b>, {d * 100:.1f}% above it")
+    fresh = [r.symbol for r in results if r.fresh and r.signal in ("STRONG BUY", "BUY")]
+    if fresh:
+        out.append(f"🆕 Turned bullish today: {esc(', '.join(fresh[:12]))}" + (" …" if len(fresh) > 12 else ""))
+    sm = X.track_summary(track, mkt)
+    if sm["closed"]:
+        out.append(f"📊 Track record: {sm['closed']} finished signals, {sm['win_rate']:.0%} won, "
+                   f"average {sm['avg_ret']:+.1f}% each ({sm['open']} still open)")
+    return [f"<b>{esc(M['label'])}</b>"] + (out or ["Nothing held and no new signals."])
+
+
 def main() -> int:
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat:
@@ -155,10 +193,13 @@ def main() -> int:
     held = [m for m, h in books.items() if m in ALL and len(h.dropna(how="all"))]
 
     forced = [m.strip() for m in os.environ.get("MARKETS", "").split(",") if m.strip() in ALL]
+    sched = os.environ.get("SCHEDULE", "").strip()
+    summary = sched == SUMMARY or os.environ.get("SUMMARY", "").lower() == "true"
     if forced:
         due = forced
+    elif summary:                   # 4:10 PM IST: markets you hold or follow; skip Indian markets on holidays
+        due = [m for m in ALL if not (E.MARKETS[m]["hours"] and X.is_holiday(m, now.date()))]
     else:
-        sched = os.environ.get("SCHEDULE", "").strip()
         due = SCHEDULES.get(sched, ALL)
         due = [m for m in due if is_open(m, now)]
     todo = [m for m in due if m in signal_mkts or m in held or watch.get(m)]
@@ -168,7 +209,15 @@ def main() -> int:
     cutoff = (now - timedelta(days=10)).strftime("%Y-%m-%d")
     state = {k: v for k, v in state.items() if v >= cutoff}
     fund_cache = load_json(FUND_CACHE, {})
-    lines, checked = [], []
+    track = load_json(TRACK, [])
+    if code:                         # the copy the website shows (may be newer than this machine's cache)
+        try:
+            online = (X.cloud_load(code + "::track") or {}).get("track")
+            if online and len(online) >= len(track):
+                track = online
+        except Exception as e:
+            print("Could not load the track record:", e)
+    lines, checked, summ = [], [], []
     for mkt in todo:
         M = E.MARKETS[mkt]
         try:
@@ -181,6 +230,13 @@ def main() -> int:
             continue
         checked.append(f"{M['label']} ({len(results)})")
         by_sym = {r.symbol: r for r in results}
+        for r in results:            # live track record: every new BUY signal in the markets you follow
+            if r.fresh and r.signal in ("STRONG BUY", "BUY") and mkt in signal_mkts:
+                X.track_add(track, mkt, r)
+        X.track_update(track, mkt, ind)
+        if summary:
+            summ.append("\n".join(summary_lines(mkt, books.get(mkt, pd.DataFrame()), ind, results, track)))
+            continue
         sec = []
         wl = set(watch.get(mkt, []))
         for r in results:
@@ -199,9 +255,22 @@ def main() -> int:
             lines.append(f"<b>{esc(M['label'])}</b>\n" + "\n".join(sec[:25])
                          + (f"\n…and {len(sec) - 25} more" if len(sec) > 25 else ""))
 
+    track = track[-1000:]
     save_json(STATE, state)
     save_json(FUND_CACHE, fund_cache)
-    if lines:
+    save_json(TRACK, track)
+    if code:
+        try:
+            X.cloud_save(code + "::track", {"track": track, "updated": now.strftime("%d %b %Y %I:%M %p IST")})
+        except Exception as e:
+            print("Could not save the track record:", e)
+    if summary:
+        if not summ:
+            print("Nothing to summarise.")
+            return 0
+        msg = ("🗒 <b>Signal Desk - daily summary</b> · " + now.strftime("%d %b") + "\n\n" + "\n\n".join(summ) +
+               "\n\n<i>Educational signals, not investment advice.</i>")
+    elif lines:
         msg = "📈 <b>Signal Desk</b> · " + now.strftime("%d %b %I:%M %p IST") + "\n\n" + "\n\n".join(lines) + \
               "\n\n<i>Educational signals, not investment advice. Nothing was bought or sold.</i>"
     elif test:
