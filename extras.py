@@ -351,7 +351,7 @@ def fetch_intraday(ticker: str, interval: str = "5m") -> pd.DataFrame | None:
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
     day = df.index.normalize()
     tp = (df["High"] + df["Low"] + df["Close"]) / 3
-    vol = df["Volume"].replace(0, pd.NA)
+    vol = df["Volume"].astype(float).where(df["Volume"] > 0)       # crypto / index volume can be 0
     df["VWAP"] = (tp * vol).groupby(day).cumsum() / vol.groupby(day).cumsum()
     return df
 
