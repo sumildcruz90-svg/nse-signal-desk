@@ -3,6 +3,8 @@ NSE Stock Signal App - Streamlit UI
 Run:  streamlit run app.py
 """
 import os
+import html
+import json
 import math
 import secrets
 import time
@@ -253,6 +255,7 @@ if st.session_state.get("_loaded_user") != AUTH["user_id"]:     # first run afte
         _saved = X.load_portfolio(AUTH) or {}
         apply_saved(_saved)
         st.session_state.alerts_code = _saved.get("alerts_code")
+        st.session_state.kite_api_key = _saved.get("kite_api_key")
         st.session_state._loaded_user = AUTH["user_id"]
     except X.SyncError as e:
         st.error(f"{e} Your changes won't be saved until this works - try Refresh.")
@@ -276,7 +279,8 @@ def persist():
         return
     try:
         payload = cloud_payload()
-        X.save_portfolio(a, {**payload, "alerts_code": st.session_state.alerts_code})
+        X.save_portfolio(a, {**payload, "alerts_code": st.session_state.alerts_code,
+                             "kite_api_key": st.session_state.get("kite_api_key")})
         if st.session_state.alerts_code:
             X.cloud_save(st.session_state.alerts_code, payload)
         st.session_state.sync_msg = ("ok", f"Saved {datetime.now(E.IST).strftime('%I:%M %p')}")
@@ -912,6 +916,132 @@ with tab1:
     st.download_button("⬇️ Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
 
 # ---------------------------------------------------------------- tab 2: stock
+BROKER_WEB = {"Zerodha (Kite)": "https://kite.zerodha.com/", "Groww": "https://groww.in/stocks/user/explore",
+              "Upstox": "https://pro.upstox.com/", "Angel One": "https://www.angelone.in/trade/",
+              "Dhan": "https://web.dhan.co/", "Alpaca": "https://app.alpaca.markets/", "CoinDCX": "https://coindcx.com/trade",
+              "WazirX": "https://wazirx.com/exchange", "Binance": "https://www.binance.com/en/trade"}
+BROKERS_FOR = {"in": ["Zerodha (Kite)", "Groww", "Upstox", "Angel One", "Dhan"], "us": ["Alpaca"],
+               "cx": ["CoinDCX", "WazirX", "Binance"]}
+GTT_HOWTO = {
+    "Zerodha (Kite)": "Search the stock → **Buy** → product **CNC**, type **Limit**, enter qty and price → tap **GTT** "
+                      "and switch on **Stoploss** and **Target** → enter the two prices → **Buy**. Kite then keeps a "
+                      "GTT OCO: whichever price comes first sells, the other is cancelled.",
+    "Groww": "Buy with a **Limit** order (Delivery). Once it fills: open the stock → **Sell** → **Stop loss & target** "
+             "(GTT/OCO) → enter both prices → place.",
+    "Upstox": "Buy with a **Limit** order (Delivery). Once it fills: **Sell** → **GTT** → choose **OCO** → enter the "
+              "stop-loss and target → place.",
+    "Angel One": "Buy with a **Limit** order (Delivery). Once it fills: **Sell** → **GTT** → OCO with stop-loss and "
+                 "target → place.",
+    "Dhan": "Buy with a **Limit** order (Delivery) - Dhan's order window also has **Stop Loss & Target**: switch it on "
+            "and enter both prices before placing.",
+    "Alpaca": "Buy with a **Limit** order, then add a **Stop** sell and a **Limit** sell at the target "
+              "(or an OCO order) for the same quantity.",
+    "CoinDCX": "Buy with a **Limit** order. Once it fills, place a **Stop-limit** sell at the stop-loss and a "
+               "**Limit** sell at the target (or OCO if offered).",
+    "WazirX": "Buy with a **Limit** order. Once it fills, place a **Stop-limit** sell at the stop-loss and a **Limit** "
+              "sell at the target.",
+    "Binance": "Buy with a **Limit** order. Once it fills, use **OCO** sell: target as the limit price, stop-loss as "
+               "the stop price.",
+}
+
+
+def num(x):
+    """Plain number for copying (no scientific notation)."""
+    return f"{x:.6g}" if (SMALL or x < 1) else f"{x:.2f}".rstrip("0").rstrip(".")
+
+
+def tick(x):
+    """Round to the exchange price step (₹0.05 on NSE; finer for coins and small prices)."""
+    if SMALL or x < 1:
+        return float(f"{x:.6g}")
+    if M["usd"]:
+        return round(x, 2)
+    return round(round(x / 0.05) * 0.05, 2)
+
+
+def kite_basket_button(sym, qty, price, api_key):
+    """Zerodha's own 'offsite order' form: opens Kite with this buy order filled in; you review and place it there."""
+    order = [{"variety": "regular", "exchange": "NSE", "tradingsymbol": sym, "transaction_type": "BUY",
+              "order_type": "LIMIT", "product": "CNC", "price": price, "quantity": int(qty), "readonly": False,
+              "tag": "signaldesk"}]
+    data = html.escape(json.dumps(order), quote=True)
+    st.iframe(f"""
+<form method="post" action="https://kite.zerodha.com/connect/basket" target="_blank" style="margin:0">
+  <input type="hidden" name="api_key" value="{html.escape(api_key, quote=True)}">
+  <input type="hidden" name="data" value="{data}">
+  <button type="submit" style="width:100%;padding:.55rem;border-radius:.5rem;border:0;background:#387ed1;color:#fff;
+    font:600 15px sans-serif;cursor:pointer">Buy {int(qty)} {html.escape(sym)} in Kite ↗</button>
+</form>""", height=48)
+
+
+def save_kite_key():
+    st.session_state.kite_api_key = (st.session_state.get("kite_key_in") or "").strip() or None
+    persist()
+
+
+def order_ticket(r):
+    """Everything needed to place the trade in your broker app, with copy buttons, plus the Kite button."""
+    st.markdown("#### 🧾 Place this trade in your broker app")
+    q, tp, why = buy_plan(r, cash_left()[0])
+    if r.signal not in ("STRONG BUY", "BUY"):
+        st.caption(f"The model says **{r.signal}** for {r.symbol} right now, so there's no buy ticket. "
+                   "It will appear here when the signal turns BUY.")
+        return
+    if q <= 0:
+        st.warning(f"No buy right now: {why}.")
+        return
+    price, stop, target = tick(r.price), tick(r.stop), tick(tp)
+    sym = r.symbol
+    c = st.columns(4)
+    for col, (lab, val) in zip(c, [("Symbol", sym), ("Quantity", fq(q).split()[0] if not FRAC else f"{q:g}"),
+                                   (f"Limit buy price {UNIT}", num(price)), (f"Stop-loss {UNIT}", num(stop))]):
+        col.caption(lab)
+        col.code(val, language=None)
+    c2 = st.columns(4)
+    c2[0].caption(f"Target / take-profit {UNIT}")
+    c2[0].code(num(target), language=None)
+    c2[1].caption("Order type")
+    c2[1].code("LIMIT · Delivery (CNC)" if M["kind"] == "stock" and not M["usd"] else "LIMIT", language=None)
+    c2[2].caption("Risk if stopped out")
+    c2[2].code(f"₹{(price - stop) * q:,.0f}", language=None)
+    c2[3].caption("Reward at target")
+    c2[3].code(f"₹{(target - price) * q:,.0f}", language=None)
+    if M["usd"] and fx:
+        st.caption(f"Prices are in ₹ (converted at US$1 = ₹{fx:,.2f}). Your {('exchange' if M['kind'] == 'crypto' else 'broker')} "
+                   f"may quote in US$/USDT: divide by {fx:,.2f}.")
+    note = X.earnings_note(earn.get(sym))
+    if note:
+        st.warning(note + ". A stop-loss can't protect you from a gap on results day.")
+
+    grp = X.BROKER_GROUP[mkt]
+    names = BROKERS_FOR[grp]
+    k1, k2 = st.columns([2, 3])
+    with k1:
+        bk = st.selectbox("Your broker", names, key=f"ticket_broker_{grp}")
+        st.link_button(f"Open {bk} ↗", BROKER_WEB[bk], width="stretch")
+        if grp == "in" and bk == "Zerodha (Kite)":
+            key = st.session_state.get("kite_api_key") or _secret("KITE_API_KEY")
+            if key and not FRAC:
+                kite_basket_button(sym, q, price, key)
+                st.caption("Opens Kite with this buy order filled in - you check it and place it there. "
+                           "Kite's button can't attach the stop-loss/target, so add the GTT as shown →")
+            else:
+                with st.popover("Set up the 'Buy in Kite' button", width="stretch"):
+                    st.markdown("Needs your **Kite Connect API key** (from your app at developers.kite.trade). "
+                                "The key alone can't trade - every order still needs you to log in to Kite and confirm. "
+                                "Never share your API **secret**.")
+                    st.text_input("Kite Connect API key", key="kite_key_in")
+                    st.button("Save key", on_click=save_kite_key)
+    with k2:
+        st.markdown(f"**How to add the stop-loss and target in {bk}**")
+        st.markdown(GTT_HOWTO[bk])
+        st.caption("Tap the copy icon on any box above to copy the number. Prices move - re-check the limit price "
+                   "before you place it.")
+    if st.button(f"✅ I placed it - add {fq(q)} {sym} to My portfolio", key=f"ticket_add_{sym}", width="stretch"):
+        buy_now(r, q, tp)
+        st.rerun()
+
+
 with tab2:
     hint = {"india": "any NSE symbol, e.g. IRCTC, ZOMATO", "etf": "any NSE ETF symbol, e.g. GOLDBEES",
             "foreign": "any US ticker, e.g. AAPL, RIVN", "crypto": "any coin, e.g. BTC, SOL, or a Yahoo ticker",
@@ -1038,6 +1168,8 @@ with tab2:
                 f"ROE {f['returnOnEquity']:.0%}" if f.get("returnOnEquity") is not None else "",
                 f"Div yield {f['dividendYield']:.2f}%" if f.get("dividendYield") else "",
                 f"Analysts: {f['recommendationKey']}" if f.get("recommendationKey") else ""] if x))
+
+    order_ticket(r)
 
     st.markdown("#### Latest news on this stock")
     sn = [] if demo else c_stock_news(pick, r.name, M["kind"])
