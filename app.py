@@ -2,8 +2,9 @@
 NSE Stock Signal App - Streamlit UI
 Run:  streamlit run app.py
 """
-import math
 import os
+import math
+import secrets
 import time
 from zoneinfo import ZoneInfo
 from datetime import datetime, time as dtime
@@ -39,6 +40,90 @@ def badge(sig):
     return f"<span class='sig {SIG_CLASS.get(sig, 'H')}'>{sig}</span>"
 
 
+# ---------------------------------------------------------------- login (everyone signs in; each account has its own data)
+@st.cache_resource
+def _pending_logins():
+    """Login id -> (PKCE code verifier, time). Kept on the server so an email link opened on another device works."""
+    return {}
+
+
+def _start_login():
+    v, c = X.pkce_pair()
+    lid = secrets.token_urlsafe(12)
+    pend, now = _pending_logins(), time.time()
+    for k in [k for k, (_, t) in list(pend.items()) if now - t > 3600]:
+        pend.pop(k, None)
+    pend[lid] = (v, now)
+    return {"challenge": c, "redirect": X.APP_URL + "?lg=" + lid}
+
+
+def logout():
+    a = st.session_state.get("auth")
+    if a:
+        X.sign_out(a["access_token"])
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+
+
+_qp = st.query_params
+if "lg" in _qp:                                   # back from GitHub or from the email link
+    _ent = _pending_logins().pop(_qp.get("lg"), None)
+    if _qp.get("code") and _ent:
+        try:
+            st.session_state.auth = X.exchange_code(_qp.get("code"), _ent[0])
+        except X.AuthError as e:
+            st.session_state.auth_err = f"Login failed: {e}"
+    elif _qp.get("error_description") or _qp.get("error"):
+        st.session_state.auth_err = "Login failed: " + str(_qp.get("error_description") or _qp.get("error")).replace("+", " ")
+    else:
+        st.session_state.auth_err = "That login link has expired or was already used - please log in again."
+    st.query_params.clear()
+
+
+def ensure_fresh():
+    """Renew the login a little before it expires (logins last an hour; renewal is automatic)."""
+    a = st.session_state.get("auth")
+    if a and a["expires_at"] - time.time() < 120:
+        try:
+            st.session_state.auth = X.refresh_session(a["refresh_token"])
+        except X.AuthError:
+            st.session_state.auth = None
+    return st.session_state.get("auth")
+
+
+ensure_fresh()
+
+if not st.session_state.get("auth"):
+    st.title("📈 Signal Desk")
+    st.write("Log in to see today's signals and keep your own portfolio, watchlist and trade history. "
+             "Each account only sees its own data.")
+    if "login_link" not in st.session_state:
+        st.session_state.login_link = _start_login()
+    _ll = st.session_state.login_link
+    if st.session_state.get("auth_err"):
+        st.error(st.session_state.auth_err)
+    l1, l2 = st.columns(2)
+    with l1:
+        st.markdown("##### With GitHub")
+        st.link_button("Continue with GitHub", X.github_login_url(_ll["challenge"], _ll["redirect"]),
+                       type="primary", width="stretch")
+        st.caption("Opens GitHub in a new tab and brings you back here, logged in.")
+    with l2:
+        st.markdown("##### With email")
+        with st.form("email_login", border=False):
+            _em = st.text_input("Email address", placeholder="you@example.com")
+            if st.form_submit_button("Email me a login link", width="stretch"):
+                try:
+                    X.email_login(_em, _ll["challenge"], _ll["redirect"])
+                    st.success(f"Login link sent to **{_em.strip()}**. Open it on this or any device - "
+                               "it logs you in there. Check spam if it doesn't arrive in a minute.")
+                except X.AuthError as e:
+                    st.error(str(e))
+    st.caption("You stay logged in while this page is open. Educational tool, not investment advice.")
+    st.stop()
+
+AUTH = st.session_state.auth
+
 # ---------------------------------------------------------------- market switcher (each market is its own section)
 st.title("📈 Signal Desk")
 mkt = st.segmented_control("Market", list(E.MARKETS), format_func=lambda k: E.MARKETS[k]["label"],
@@ -62,10 +147,6 @@ def qround(x):
 
 def fq(q):
     return (f"{q:,.4f}".rstrip("0").rstrip(".") if FRAC else f"{int(q):,}")
-
-
-HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "holdings.csv" if mkt == "india" else f"holdings_{mkt}.csv")
 
 
 # ---------------------------------------------------------------- sidebar
@@ -132,7 +213,7 @@ def broker_disconnect(grp):
 
 
 # Upstox sends you back here with ?code=... after you log in
-if "code" in st.query_params and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
+if "code" in st.query_params and "lg" not in st.query_params and UPSTOX_CFG["key"] and UPSTOX_CFG["secret"]:
     try:
         tok = E.upstox_exchange_code(st.query_params["code"], UPSTOX_CFG["key"], UPSTOX_CFG["secret"], UPSTOX_CFG["redirect"])
         st.session_state.broker_name_in = "Upstox"
@@ -151,11 +232,30 @@ if _bc and time.time() - _bc["ts"] > 300:
         st.session_state.broker_errs[GRP] = f"Balance not refreshed: {e}"
     _bc["ts"] = time.time()
 
-# ---------------------------------------------------------------- cloud save + watchlist state
+# ---------------------------------------------------------------- your account's saved data + watchlist state
 st.session_state.setdefault("watch", {})      # market -> [symbols]
 st.session_state.setdefault("searched", {})   # market -> [symbols looked up with search]
-st.session_state.setdefault("sync_code", None)
+st.session_state.setdefault("alerts_code", None)
 st.session_state.setdefault("sync_msg", None)
+
+
+def apply_saved(data):
+    st.session_state.books = {}
+    for m, b in (data.get("books") or {}).items():
+        h, c = X.book_from_json(b)
+        st.session_state.books[m] = {"hold": h, "closed": c, "last_exit": None}
+    st.session_state.watch = {m: list(v) for m, v in (data.get("watch") or {}).items()}
+    st.session_state.book_mkt = None   # reload this market's book from what was saved
+
+
+if st.session_state.get("_loaded_user") != AUTH["user_id"]:     # first run after logging in: load this account's data
+    try:
+        _saved = X.load_portfolio(AUTH) or {}
+        apply_saved(_saved)
+        st.session_state.alerts_code = _saved.get("alerts_code")
+        st.session_state._loaded_user = AUTH["user_id"]
+    except X.SyncError as e:
+        st.error(f"{e} Your changes won't be saved until this works - try Refresh.")
 
 
 def cloud_payload():
@@ -167,46 +267,48 @@ def cloud_payload():
 
 
 def persist():
-    """Save everything online (encrypted) when auto-save is on."""
-    code = st.session_state.sync_code
-    if not code:
+    """Save everything to this account (and to the encrypted copy the Telegram alerts read, if linked)."""
+    if st.session_state.get("_loaded_user") != AUTH["user_id"]:
+        return                       # never overwrite saved data we failed to load
+    a = ensure_fresh()
+    if not a:
+        st.session_state.sync_msg = ("err", "Your login expired - log in again to save.")
         return
     try:
-        X.cloud_save(code, cloud_payload())
-        st.session_state.sync_msg = ("ok", f"Saved online at {datetime.now(E.IST).strftime('%I:%M %p')}")
+        payload = cloud_payload()
+        X.save_portfolio(a, {**payload, "alerts_code": st.session_state.alerts_code})
+        if st.session_state.alerts_code:
+            X.cloud_save(st.session_state.alerts_code, payload)
+        st.session_state.sync_msg = ("ok", f"Saved {datetime.now(E.IST).strftime('%I:%M %p')}")
     except Exception as e:
-        st.session_state.sync_msg = ("err", f"Online save failed: {e}")
+        st.session_state.sync_msg = ("err", f"Save failed: {e}")
 
 
-def sync_load():
-    code = (st.session_state.get("sync_code_in") or "").strip()
+def link_alerts():
+    code = (st.session_state.get("alerts_code_in") or "").strip()
     bad = X.check_code(code)
     if bad:
         st.session_state.sync_msg = ("err", bad)
         return
     try:
-        data = X.cloud_load(code)
-    except Exception as e:
+        old = X.cloud_load(code)
+    except X.SyncError as e:
         st.session_state.sync_msg = ("err", str(e))
         return
-    st.session_state.sync_code = code
-    st.session_state.sync_code_in = ""
-    if data is None:          # new code: start saving what is on screen now
-        persist()
-        st.session_state.sync_msg = ("ok", "New sync code - your portfolio is now saved online and will auto-save.")
-        return
-    st.session_state.books = {}
-    for m, b in (data.get("books") or {}).items():
-        h, c = X.book_from_json(b)
-        st.session_state.books[m] = {"hold": h, "closed": c, "last_exit": None}
-    st.session_state.watch = {m: list(v) for m, v in (data.get("watch") or {}).items()}
-    st.session_state.book_mkt = None   # reload this market's book from what was saved
-    st.session_state.sync_msg = ("ok", "Loaded your saved portfolio. Changes now auto-save.")
+    empty = not any(len(b["hold"].dropna(how="all")) or b.get("closed") for b in st.session_state.get("books", {}).values()) \
+        and not len(st.session_state.get("hold", pd.DataFrame()).dropna(how="all"))
+    if old and empty:                # bring over a portfolio saved earlier with this code
+        apply_saved(old)
+    st.session_state.alerts_code = code
+    st.session_state.alerts_code_in = ""
+    persist()
+    st.session_state.sync_msg = ("ok", "Telegram alerts linked - they now follow this account's holdings.")
 
 
-def sync_off():
-    st.session_state.sync_code = None
-    st.session_state.sync_msg = ("ok", "Auto-save is off for this visit. Your saved data stays online.")
+def unlink_alerts():
+    st.session_state.alerts_code = None
+    persist()
+    st.session_state.sync_msg = ("ok", "Telegram alerts unlinked from this account.")
 
 
 def watch_toggle(sym):
@@ -241,6 +343,14 @@ def do_search():
     st.session_state[f"search_{mkt}"] = ""
 
 with st.sidebar:
+    _who = AUTH.get("name") or AUTH.get("email") or "your account"
+    a1, a2 = st.columns([3, 2])
+    a1.markdown(f"👤 **{_who}**")
+    a2.button("Log out", on_click=logout, width="stretch")
+    st.caption("Holdings, closed trades and watchlists save to your account automatically.")
+    if st.session_state.sync_msg:
+        _k, _t = st.session_state.sync_msg
+        (st.caption if _k == "ok" else st.error)(("✅ " if _k == "ok" else "") + _t)
     st.header("⚙️ Settings")
     if mkt == "india":
         index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
@@ -304,6 +414,11 @@ with st.sidebar:
         st.caption(f"Your balance ₹{E.px(conn['amt'])} is below the ₹500 minimum, so ₹500 is used.")
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
     max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
+    risk_cap = st.slider("Max total risk (% of capital)", 2, 20, 6,
+                         help="Buy buttons won't let the loss-if-every-stop-is-hit go above this share of your capital.") / 100
+    sector_cap = st.slider("Max in one sector (% of capital)", 10, 100, 40,
+                           help="Buy buttons won't put more than this share of your capital into one sector "
+                                "(stocks only).") / 100
     target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
     auto = st.toggle("Auto-refresh every 5 min while market is open", value=True,
                      help={"india": "Mon-Fri, 9:15 AM - 3:30 PM IST.", "etf": "Mon-Fri, 9:15 AM - 3:30 PM IST.",
@@ -313,32 +428,25 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
 
-    with st.expander("☁️ Save portfolio online" + (" · auto-save on ✅" if st.session_state.sync_code else "")):
-        if st.session_state.sync_code:
-            st.write("Your holdings, closed trades and watchlists (all markets) save online after every change.")
-            st.button("Turn off auto-save", on_click=sync_off, width="stretch")
+    with st.expander("📲 Phone alerts (Telegram)" + (" · linked ✅" if st.session_state.alerts_code else "")):
+        if st.session_state.alerts_code:
+            st.write("Alerts follow this account's holdings and watchlists, and record the live track record.")
+            st.button("Unlink alerts", on_click=unlink_alerts, width="stretch")
         else:
-            st.text_input("Sync code", type="password", key="sync_code_in", placeholder="e.g. mango-river-tiger-42",
-                          help="Make up a private phrase (10+ characters). The same code on another phone or computer "
-                               "loads the same portfolio. A new code starts a new save.")
-            st.button("Load / start saving", on_click=sync_load, type="primary", width="stretch")
-            st.caption("Your data is encrypted with this code before it leaves the page - nobody can read it "
-                       "without the code, and **a lost code can't be recovered**. Write it down.")
-        if st.session_state.sync_msg:
-            kind, text = st.session_state.sync_msg
-            (st.success if kind == "ok" else st.error)(text)
-
-    with st.expander("📲 Phone alerts (Telegram)"):
+            st.text_input("Alerts code", type="password", key="alerts_code_in",
+                          help="The same private phrase you saved as the SYNC_CODE secret on GitHub (10+ characters). "
+                               "The app keeps an encrypted copy of your portfolio under it for the alert robot.")
+            st.button("Link alerts", on_click=link_alerts, type="primary", width="stretch")
         st.markdown(
             "Get a Telegram message when a stock **turns bullish today** or one of your holdings hits its "
-            "**stop-loss / take-profit / exit signal** - even with this page closed. It runs on GitHub every 30 min "
-            "in market hours (crypto every 2 h).\n\n"
+            "**stop-loss / take-profit / exit signal** - even with this page closed - plus a daily summary at 4:10 PM. "
+            "It runs on GitHub every 30 min in market hours (crypto every 2 h) and skips exchange holidays.\n\n"
             "1. In Telegram, chat with **@BotFather** → `/newbot` → copy the bot token.\n"
             "2. Send your new bot any message, then open `api.telegram.org/bot<TOKEN>/getUpdates` "
             "and copy the `chat` → `id` number.\n"
             "3. GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**: add "
-            "`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. For holding alerts also add `SYNC_CODE` "
-            "(your sync code above).\n"
+            "`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. For holding alerts and the track record also add "
+            "`SYNC_CODE` (a private phrase), and enter the same phrase as the **Alerts code** above.\n"
             "4. **Actions** tab → *Telegram alerts* → **Run workflow** to test.\n\n"
             "Never paste the bot token into a chat or into a file in the repo - only into GitHub secrets.")
     st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
@@ -361,7 +469,7 @@ def market_open(now=None):
         return True
     tz, start, end = M["hours"]
     now = (now or datetime.now(E.IST)).astimezone(ZoneInfo(tz))
-    return now.weekday() < 5 and dtime(*start) <= now.time() <= dtime(*end)
+    return now.weekday() < 5 and not X.is_holiday(mkt, now.date()) and dtime(*start) <= now.time() <= dtime(*end)
 
 
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False)
@@ -619,11 +727,7 @@ if st.session_state.get("book_mkt") != mkt:
         st.session_state.hold, st.session_state.closed = book["hold"], book["closed"]
         st.session_state.last_exit = book["last_exit"]
     else:
-        try:
-            st.session_state.hold = pd.read_csv(HOLD_FILE)
-        except Exception:
-            st.session_state.hold = (pd.DataFrame({"Symbol": ["RELIANCE", "INFY"], "Buy price": [1300.0, 1500.0], "Qty": [10, 10]})
-                                     if mkt == "india" else pd.DataFrame(columns=HCOLS))
+        st.session_state.hold = pd.DataFrame(columns=HCOLS)          # new account: start empty
         st.session_state.closed, st.session_state.last_exit = [], None
     st.session_state.hold_ver += 1
     st.session_state.book_mkt = mkt
@@ -636,10 +740,6 @@ def set_holdings(dfh):
     """Replace holdings and reset the editor so its old edits don't re-apply."""
     st.session_state.hold = norm_hold(dfh).reset_index(drop=True)
     st.session_state.hold_ver += 1
-    try:
-        st.session_state.hold.to_csv(HOLD_FILE, index=False)
-    except Exception:
-        pass
     persist()
 
 
@@ -656,14 +756,47 @@ def cash_left(dfh=None):
     return max(0.0, capital - invested), invested
 
 
+def exposure(dfh=None):
+    """(loss if every stop is hit, holdings value by sector) for the current holdings."""
+    dfh = st.session_state.hold if dfh is None else dfh
+    risk, sec = 0.0, {}
+    for _, h in dfh.dropna(subset=["Symbol"]).iterrows():
+        s = str(h["Symbol"]).strip().upper()
+        try:
+            bp, qn = float(h["Buy price"]), float(h["Qty"])
+        except (TypeError, ValueError):
+            continue
+        if not (bp > 0 and qn > 0):
+            continue
+        last = float(ind[s]["Close"].iloc[-1]) if s in ind else bp
+        sl = pd.to_numeric(h.get("Stop loss"), errors="coerce")
+        sl = float(sl) if pd.notna(sl) and sl > 0 else bp * (1 - max_loss)
+        risk += max(0.0, last - sl) * qn
+        sector = by_sym[s].sector if s in by_sym else "Unknown"
+        sec[sector] = sec.get(sector, 0.0) + last * qn
+    return risk, sec
+
+
 def buy_plan(r, cash):
-    """Quantity to buy now at the latest price, plus a take-profit that is always above the buy price."""
+    """(quantity, take-profit, why-not) for buying now at the latest price. Respects your per-trade risk,
+    cash, the 20% per-stock cap, and the total-risk and sector caps in the sidebar."""
     px, per = r.price, r.price - r.stop
     if per <= 0:
-        return 0, None
-    q = qround(min(risk_amt / per, capital * CAP_FRAC / px, cash / px))
+        return 0, None, "Stop-loss is above the price"
+    open_risk, sec = exposure()
+    room_risk = capital * risk_cap - open_risk
+    room_sec = (capital * sector_cap - sec.get(r.sector, 0.0)) if (M["kind"] == "stock" and r.sector != "Unknown") else float("inf")
+    limits = {"cash": cash / px, "risk": room_risk / per, "sector": room_sec / px}
+    q = qround(max(0.0, min(risk_amt / per, capital * CAP_FRAC / px, *limits.values())))
     tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per
-    return max(q, 0), tp
+    why = None
+    if q <= 0:
+        why = ("Total-risk limit reached" if limits["risk"] < 1 and limits["risk"] <= min(limits.values()) + 1e-9 else
+               f"{r.sector} sector limit reached" if limits["sector"] < 1 and limits["sector"] <= min(limits.values()) + 1e-9 else
+               "Can't afford with your capital")
+        if FRAC and why == "Can't afford with your capital" and min(limits.values()) > 0:
+            why = "Amount too small"
+    return max(q, 0), tp, why
 
 
 def buy_now(r, q, tp, base=None):
@@ -682,9 +815,10 @@ def buy_button(r, where):
     if r.symbol in held:
         st.button("✓ In your portfolio", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
         return
-    q, tp = buy_plan(r, cash_left()[0])
+    q, tp, why = buy_plan(r, cash_left()[0])
     if q <= 0:
-        st.button("Can't afford with your capital", key=f"{where}_na_{r.symbol}", disabled=True, width="stretch")
+        st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
+                  help="Change the limits under Risk settings in the sidebar." if "limit" in why else None)
         return
     if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
                  type="primary", width="stretch",
@@ -695,7 +829,8 @@ def buy_button(r, where):
         st.rerun()
 
 
-tab1, tab2, tab3, tab4, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)", "🧪 Backtest", "ℹ️ How it works"])
+tab1, tab2, tab3, tab4, tab7, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)",
+                                                   "📊 Track record", "🧪 Backtest", "ℹ️ How it works"])
 
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
@@ -804,7 +939,7 @@ with tab2:
     inw = pick in st.session_state.watch.get(mkt, [])
     h2.button("★ Watching" if inw else "☆ Add to watchlist", on_click=watch_toggle, args=(pick,), width="stretch",
               help="Remove from watchlist" if inw else "Shows this at the top of Signals"
-                   + (" and saves it online" if st.session_state.sync_code else ""))
+                   + " and saves it to your account")
     st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}"
                 + (" · not in this market's list (added by search)" if pick not in UNI_SYMS else "")
                 + "</span>", unsafe_allow_html=True)
@@ -966,8 +1101,8 @@ with tab4:
     b1, b2 = st.columns(2)
     if b1.button("💾 Save holdings"):
         set_holdings(edited)
-        st.success("Saved online (encrypted)." if st.session_state.sync_code else
-                   "Saved for this visit. To keep it, turn on **☁️ Save portfolio online** in the sidebar or download a copy.")
+        st.success("Saved to your account." if st.session_state.sync_msg and st.session_state.sync_msg[0] == "ok"
+                   else "Could not save - see the message at the top of the sidebar.")
     b2.download_button("⬇️ Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
 
     rows, missing = [], []
@@ -1144,8 +1279,7 @@ with tab4:
             st.session_state.closed = []
             persist()
             st.rerun()
-        st.caption("Closed trades are saved online when auto-save is on (sidebar → ☁️ Save portfolio online); "
-                   "otherwise they last only while this page is open - download the CSV to keep a record.")
+        st.caption("Closed trades are saved to your account. Download the CSV if you want your own copy.")
 
         # ---- tax report
         with st.expander("🧾 Tax report (estimate, India)"):
@@ -1201,20 +1335,20 @@ with tab4:
                f"**₹{cash:,.0f} available**. New-today signals first. Buy also sets the stop-loss and take-profit (2× risk) "
                "in your holdings - change them there any time. **Buy adds the stock to your holdings here - "
                "it does not place an order at your broker**, so buy it in Groww / Upstox too.")
-    sugg = []
+    sugg, blocked = [], []
     for r in sorted([r for r in results if r.signal in ("STRONG BUY", "BUY") and r.symbol not in held],
                     key=lambda r: (not r.fresh, -r.score)):
-        px = r.price
-        per = px - r.stop
-        if per <= 0:
-            continue
-        q = qround(min(risk_amt / per, capital * CAP_FRAC / px, cash / px))
+        q, tp, why = buy_plan(r, cash)
         if q <= 0:
+            if why and "limit" in why:
+                blocked.append(f"{r.symbol} ({why.replace(' reached', '')})")
             continue
-        tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per  # take-profit always above the buy price
         sugg.append((r, q, tp))
         if len(sugg) == 5:
             break
+    if blocked:
+        st.caption("🛡️ Skipped by your risk limits: " + ", ".join(blocked[:8]) + (" …" if len(blocked) > 8 else "")
+                   + ". Change them under Risk settings in the sidebar.")
     if not sugg:
         st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
     for r, q, tp in sugg:
@@ -1233,6 +1367,62 @@ with tab4:
             if c2.button(f"Buy {fq(q)}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
                 buy_now(r, q, tp, base=edited)
                 st.rerun()
+
+# ---------------------------------------------------------------- tab 7: live track record
+@st.cache_data(ttl=300, show_spinner=False)
+def c_track(code):
+    d = X.cloud_load(code + "::track")
+    return (d or {}).get("track", []), (d or {}).get("updated")
+
+
+with tab7:
+    st.subheader("How the signals actually did")
+    st.caption("Unlike the backtest, this is recorded live: the Telegram alert robot saves every new BUY signal the moment "
+               "it appears, then scores it on the following days - **target hit**, **stop-loss hit**, or closed at the "
+               f"market price after {X.TRACK_DAYS} trading days. Nothing is replayed with hindsight.")
+    if not st.session_state.alerts_code:
+        st.info("The track record is kept by the Telegram alert robot. Set up alerts and enter your **Alerts code** in "
+                "the sidebar (📲 Phone alerts) to see it here.")
+    else:
+        try:
+            track, upd = c_track(st.session_state.alerts_code)
+        except X.SyncError as e:
+            track, upd = [], None
+            st.error(str(e))
+        if not track:
+            st.info("Nothing recorded yet. Signals are recorded from the next alert run during market hours, and results "
+                    "appear as they play out - check back in a few days.")
+        else:
+            tdf = pd.DataFrame(track)
+            scope = st.segmented_control("Show", ["This market", "All markets"], default="This market", key="track_scope") \
+                or "This market"
+            if scope == "This market":
+                tdf = tdf[tdf["market"] == mkt]
+            sm = X.track_summary(tdf.to_dict("records"))
+            k = st.columns(5)
+            k[0].metric("Signals recorded", sm["signals"])
+            k[1].metric("Finished", sm["closed"], f"{sm['open']} still open", delta_color="off")
+            k[2].metric("Win rate", f"{sm['win_rate']:.0%}" if sm["win_rate"] is not None else "—")
+            k[3].metric("Avg result per trade", f"{sm['avg_ret']:+.1f}%" if sm["avg_ret"] is not None else "—")
+            k[4].metric("Target / stop hit", f"{sm['target']} / {sm['stop']}")
+            if sm["closed"] < 20:
+                st.caption("Fewer than 20 finished signals - too few to judge yet. Treat these numbers as early.")
+            lab = {"open": "⏳ Open", "target": "🎯 Target hit", "stop": "🛑 Stop hit", "timeout": f"⌛ {X.TRACK_DAYS} days up"}
+            show = tdf.assign(Result=tdf["status"].map(lab), Market=tdf["market"].map(lambda m: E.MARKETS[m]["label"]))
+            show = show.rename(columns={"symbol": "Symbol", "signal": "Signal", "score": "Score", "date": "Signal date",
+                                        "entry": "Price then", "stop": "Stop", "target": "Target", "exit": "Price now / exit",
+                                        "exit_date": "Exit date", "ret": "Return %", "days": "Days"})
+            st.dataframe(show.sort_values("Signal date", ascending=False)[
+                ["Signal date", "Market", "Symbol", "Signal", "Score", "Price then", "Stop", "Target", "Result",
+                 "Exit date", "Price now / exit", "Return %", "Days"]],
+                hide_index=True, width="stretch", height=420, column_config={
+                    "Price then": st.column_config.NumberColumn(format="₹%.4g"), "Stop": st.column_config.NumberColumn(format="₹%.4g"),
+                    "Target": st.column_config.NumberColumn(format="₹%.4g"),
+                    "Price now / exit": st.column_config.NumberColumn(format="₹%.4g"),
+                    "Return %": st.column_config.NumberColumn(format="%+.1f")})
+            st.caption((f"Last updated by the alert robot: {upd}. " if upd else "") +
+                       "Returns are from the price when the signal appeared, before costs. Past results don't predict "
+                       "future ones.")
 
 # ---------------------------------------------------------------- tab 6: backtest
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -1394,8 +1584,11 @@ in fractions (down to 0.0001 of a coin); memecoins are very volatile - size smal
 ### Tools
 - **⭐ Watchlist & search** - in *Stock analysis*, search any symbol (even ones outside the list) and add it to your
   watchlist; watched symbols appear at the top of *Signals* with a Buy button when they turn bullish.
-- **☁️ Save portfolio online** (sidebar) - pick a private sync code; holdings, closed trades and watchlists for every
-  market are encrypted with it and saved after each change. Use the same code on another device to load them.
+- **👤 Your account** - log in with GitHub or an email link. Holdings, closed trades and watchlists for every market
+  save to your account automatically and nobody else can see them; log in on another device to get them there.
+- **📊 Track record** - the Telegram alert robot records every new BUY signal when it happens and scores it later
+  (target hit, stop-loss hit, or closed after 20 trading days), so you can see how the signals really do.
+- **🛡️ Risk limits** (sidebar) - Buy buttons respect a cap on total risk and on how much goes into one sector.
 - **📲 Telegram alerts** (sidebar) - phone messages for new buy signals and exits, run by GitHub even when this page is closed.
 - **📅 Results-day warning** - stocks with quarterly results in the next 14 days are flagged on cards and in your portfolio.
 - **🛡️ Risk overview** and **🧾 Tax report** - in *My portfolio*.
