@@ -622,3 +622,91 @@ def track_summary(track: list, market: str | None = None) -> dict:
             "win_rate": len(wins) / len(closed) if closed else None,
             "avg_ret": sum(t["ret"] for t in closed) / len(closed) if closed else None,
             "target": sum(t["status"] == "target" for t in closed), "stop": sum(t["status"] == "stop" for t in closed)}
+
+
+# ---------------------------------------------------------------------------
+# 10. TELEGRAM ALERTS FOR EVERY ACCOUNT (one bot; each person links their own chat)
+# ---------------------------------------------------------------------------
+BOT_USERNAME = "signaldesk_sumil_alerts_bot"
+
+
+def _rest(method, path, sess=None, service_key=None, body=None, prefer=None, url=SUPABASE_URL):
+    """Database call as the logged-in user (sess) or as the alert robot (service_key, server side only)."""
+    if requests is None:
+        raise SyncError("The requests package is missing.")
+    if service_key:
+        h = {"apikey": service_key, "Content-Type": "application/json"}
+        if not service_key.startswith("sb_secret_"):
+            h["Authorization"] = f"Bearer {service_key}"
+    else:
+        h = _rest_headers(sess)
+    if prefer:
+        h["Prefer"] = prefer
+    try:
+        r = requests.request(method, f"{url}/rest/v1/{path}", headers=h, timeout=20,
+                             data=None if body is None else json.dumps(body, default=str))
+    except Exception as e:
+        raise SyncError(f"Could not reach the database ({type(e).__name__}).")
+    if r.status_code >= 300:
+        raise SyncError(f"Database error (HTTP {r.status_code}).")
+    return _json(r) if r.text else None
+
+
+def get_alert_link(sess) -> dict | None:
+    rows = _rest("GET", f"alert_links?select=link_code,chat_id,markets,linked_at&user_id=eq.{sess['user_id']}", sess)
+    return rows[0] if rows else None
+
+
+def save_alert_link(sess, **fields) -> dict | None:
+    fields = {**fields, "user_id": sess["user_id"], "updated_at": datetime.now(timezone.utc).isoformat()}
+    rows = _rest("POST", "alert_links", sess, body=fields, prefer="resolution=merge-duplicates,return=representation")
+    return rows[0] if rows else None
+
+
+def new_link_code() -> str:
+    return secrets.token_urlsafe(18)
+
+
+def get_track(sess) -> tuple[list, str | None]:
+    """The live track record, shared by every account."""
+    rows = _rest("GET", "app_state?select=data,updated_at&key=eq.track", sess)
+    if not rows:
+        return [], None
+    d = rows[0]["data"] or {}
+    return d.get("track", []), d.get("updated")
+
+
+def tg_updates(token: str, offset: int | None = None) -> list:
+    if requests is None or not token:
+        return []
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=20,
+                         params={"timeout": 0, "allowed_updates": json.dumps(["message"]),
+                                 **({"offset": offset} if offset else {})})
+        return (_json(r) or {}).get("result", []) if r.status_code == 200 else []
+    except Exception:
+        return []
+
+
+def tg_start_codes(updates: list) -> list[tuple[int, str, int]]:
+    """(chat_id, command, update_id) for /start <code> and /stop messages sent to the bot."""
+    out = []
+    for u in updates:
+        m = u.get("message") or {}
+        text = (m.get("text") or "").strip()
+        chat = (m.get("chat") or {}).get("id")
+        if chat and text.startswith("/start "):
+            code = text.split(maxsplit=1)[1].strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", code):      # only codes in the format the website makes
+                out.append((chat, code, u["update_id"]))
+        elif chat and text.split("@")[0] in ("/stop", "/unlink"):
+            out.append((chat, "/stop", u["update_id"]))
+    return out
+
+
+def tg_find_start(token: str, code: str) -> int | None:
+    """Chat id of whoever tapped Start on this person's link (not yet confirmed to Telegram)."""
+    for chat, cmd, _ in tg_start_codes(tg_updates(token)):
+        if cmd == code:
+            return chat
+    return None
