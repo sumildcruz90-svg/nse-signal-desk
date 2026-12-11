@@ -91,6 +91,11 @@ def plain(s):
     return re.sub(r"^[^\w₹(]+\s*", "", s or "")
 
 
+def _esc(s):
+    """Outside text (news titles, sources) shown inside HTML: no tags, no markdown link tricks."""
+    return html.escape(str(s or "")).replace("[", "&#91;").replace("]", "&#93;")
+
+
 def mood_dot(s):
     return f"<span class='dot {'pos' if s > 0.15 else ('neg' if s < -0.15 else '')}'></span>"
 
@@ -118,6 +123,36 @@ def logout():
         X.sign_out(a["access_token"])
     for k in list(st.session_state.keys()):
         del st.session_state[k]
+    st.session_state.forget_login = True       # also wipe the saved login on this device
+
+
+# Remembers the login on this device (browser storage), so people stay logged in until they press Log out.
+# Only the login's renewal token is kept; it is swapped for a fresh one every time it is used.
+KEEP_JS = """
+export default function ({ data, setTriggerValue }) {
+  const K = "signal_desk_login";
+  let s = null;
+  try { s = window.localStorage; } catch (e) { s = null; }
+  if (!data) return;
+  if (typeof data.save === "string" && s) {
+    try { if (data.save) { s.setItem(K, data.save); } else { s.removeItem(K); } } catch (e) {}
+  }
+  if (data.read) {
+    let v = "";
+    try { v = (s && s.getItem(K)) || ""; } catch (e) { v = ""; }
+    setTriggerValue("token", v);
+  }
+}
+"""
+_v2 = getattr(st.components, "v2", None)
+_keeper = _v2.component("signal_desk_keeper", js=KEEP_JS) if _v2 else None
+
+
+def keep_login(save=None, read=False, key="keeper"):
+    if _keeper is None:
+        return None
+    return _keeper(key=key, data={"save": save, "read": read}, height=0,
+                   on_token_change=(lambda: None) if read else None)
 
 
 _qp = st.query_params
@@ -149,6 +184,21 @@ def ensure_fresh():
 ensure_fresh()
 
 if not st.session_state.get("auth"):
+    if st.session_state.pop("forget_login", False):
+        keep_login(save="", key="keeper_clear")
+        st.session_state.restore_done = True
+    elif not st.session_state.get("restore_done"):
+        _res = keep_login(read=True, key="keeper_read")
+        _tok = getattr(_res, "token", None) if _res is not None else ""
+        if _tok is not None:                             # the browser has answered (or can't store logins)
+            st.session_state.restore_done = True
+            if _tok:
+                try:
+                    st.session_state.auth = X.refresh_session(_tok)
+                    st.rerun()
+                except X.AuthError:
+                    st.session_state.forget_login = True     # expired or revoked - forget it
+                    st.rerun()
     st.title("Signal Desk")
     st.write("Log in to see today's signals and keep your own portfolio, watchlist and trade history. "
              "Each account only sees its own data.")
@@ -174,10 +224,11 @@ if not st.session_state.get("auth"):
                                "it logs you in there. Check spam if it doesn't arrive in a minute.")
                 except X.AuthError as e:
                     st.error(str(e))
-    st.caption("You stay logged in while this page is open. Educational tool, not investment advice.")
+    st.caption("You stay logged in on this device until you press Log out. Educational tool, not investment advice.")
     st.stop()
 
 AUTH = st.session_state.auth
+keep_login(save=AUTH["refresh_token"], key="keeper_save")   # renewal tokens rotate, so store the latest one
 
 # ---------------------------------------------------------------- market switcher (each market is its own section)
 st.title("Signal Desk")
@@ -1292,8 +1343,8 @@ with tab2:
         s = n["sentiment"]
         dot = mood_dot(s)
         t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
-        link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
-        st.markdown(f"{dot} {link}  \n<span class='small'>{n['source']} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
+        link = f"[{_esc(n['title'])}]({n['link']})" if str(n.get("link", "")).startswith("http") else _esc(n["title"])
+        st.markdown(f"{dot} {link}  \n<span class='small'>{_esc(n['source'])} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- tab 3: news
 with tab3:
@@ -1310,8 +1361,8 @@ with tab3:
         dot = mood_dot(s)
         t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
         tags = " ".join(f"`{x}`" for x in n.get("symbols", []))
-        link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
-        st.markdown(f"{dot} {link} {tags}  \n<span class='small'>{n['source']} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
+        link = f"[{_esc(n['title'])}]({n['link']})" if str(n.get("link", "")).startswith("http") else _esc(n["title"])
+        st.markdown(f"{dot} {link} {tags}  \n<span class='small'>{_esc(n['source'])} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
         shown += 1
         if shown >= 120:
             break
