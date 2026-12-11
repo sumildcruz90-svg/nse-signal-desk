@@ -6,6 +6,7 @@ import os
 import html
 import json
 import math
+import re
 import secrets
 import time
 from zoneinfo import ZoneInfo
@@ -20,15 +21,51 @@ from plotly.subplots import make_subplots
 import engine as E
 import extras as X
 
-st.set_page_config(page_title="Signal Desk", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Signal Desk", page_icon=":material/candlestick_chart:", layout="wide")
 
 st.markdown("""
 <style>
-.block-container{padding-top:4.2rem;max-width:1400px}
-.sig{display:inline-block;padding:2px 10px;border-radius:12px;font-weight:600;font-size:0.85rem;color:#fff}
-.SB{background:#0a7d3b}.B{background:#2e9e5b}.H{background:#8a8a8a}.S{background:#c0392b}
-.card{border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px 14px;margin-bottom:10px}
-.small{font-size:.85rem;opacity:.8}
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap');
+.block-container{padding-top:4rem;max-width:1440px}
+.mono,[data-testid="stMetricValue"]{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.small{font-size:13px;color:#a1a1a6}
+.muted{color:#85858b}
+/* primary buttons: off-white with dark text, never an alarm colour */
+[data-testid="stBaseButton-primary"],[data-testid="stBaseLinkButton-primary"]{background:#ededed;color:#141415;
+  border:1px solid #ededed;box-shadow:inset 0 1px 0 rgba(255,255,255,.4)}
+[data-testid="stBaseButton-primary"]:hover,[data-testid="stBaseLinkButton-primary"]:hover{background:#ffffff;
+  color:#141415;border-color:#ffffff}
+[data-testid="stBaseButton-primary"]:active{transform:scale(.98)}
+[data-testid="stBaseButton-primary"] p,[data-testid="stBaseLinkButton-primary"] p{color:#141415;font-weight:500}
+button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .15s cubic-bezier(.22,1,.36,1)}
+/* signal tags */
+.sig{display:inline-block;padding:0 8px;border-radius:6px;font-size:12px;line-height:20px;font-weight:500;white-space:nowrap}
+.SB{background:rgba(76,195,138,.18);color:#4cc38a}.B{background:rgba(76,195,138,.08);color:#4cc38a}
+.H{background:rgba(237,237,237,.06);color:#a1a1a6}.S{background:rgba(229,72,77,.12);color:#e5484d}
+/* signal card */
+.c-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.c-sym{font-weight:500;font-size:15px;letter-spacing:.01em}
+.c-name{font-size:13px;color:#85858b;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-score{display:flex;align-items:baseline;gap:8px;margin-top:12px}
+.c-big{font-size:28px;line-height:1;font-weight:500}
+.c-lab{font-size:13px;color:#a1a1a6}
+.c-parts{font-size:12px;color:#85858b;margin-left:auto}
+.c-since{font-size:13px;color:#a1a1a6;margin-top:8px}
+.c-since.new{color:#ededed}
+.dot{display:inline-block;width:6px;height:6px;border-radius:3px;margin-right:8px;vertical-align:2px;background:#85858b}
+.c-since.new .dot{background:#d9a441}
+.dot.pos{background:#4cc38a}.dot.neg{background:#e5484d}.dot.amb{background:#d9a441}
+/* the price ladder: entry, stop, targets on one hairline rule */
+.ladder{margin:12px 0 0;display:flex;flex-direction:column;gap:2px}
+.ladder div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:4px 0 4px 10px;
+  border-left:2px solid rgba(237,237,237,.12);font-size:13px}
+.ladder span{color:#85858b}
+.ladder b{font-weight:400;font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;
+  color:#ededed;text-align:right}
+.ladder .st{border-left-color:#e5484d}.ladder .st b{color:#e5484d}
+.ladder .tg{border-left-color:#4cc38a}.ladder .tg b{color:#4cc38a}
+.c-foot{font-size:12px;color:#85858b;margin:12px 0 4px}
+.c-warn{font-size:12px;color:#d9a441;margin-top:4px}
 </style>""", unsafe_allow_html=True)
 
 # Plotly: scroll wheel zooms, drag pans, double-click resets
@@ -38,8 +75,20 @@ ZOOM_HINT = "Scroll to zoom in/out · drag to move · double-click to reset"
 SIG_CLASS = {"STRONG BUY": "SB", "BUY": "B", "HOLD / WATCH": "H", "SELL / EXIT": "S"}
 
 
+SIG_WORD = {"STRONG BUY": "Strong buy", "BUY": "Buy", "HOLD / WATCH": "Hold", "SELL / EXIT": "Exit"}
+
+
 def badge(sig):
-    return f"<span class='sig {SIG_CLASS.get(sig, 'H')}'>{sig}</span>"
+    return f"<span class='sig {SIG_CLASS.get(sig, 'H')}'>{SIG_WORD.get(sig, sig)}</span>"
+
+
+def plain(s):
+    """Drop a leading emoji (and the space after it) from labels that come from other modules."""
+    return re.sub(r"^[^\w₹(]+\s*", "", s or "")
+
+
+def mood_dot(s):
+    return f"<span class='dot {'pos' if s > 0.15 else ('neg' if s < -0.15 else '')}'></span>"
 
 
 # ---------------------------------------------------------------- login (everyone signs in; each account has its own data)
@@ -96,7 +145,7 @@ def ensure_fresh():
 ensure_fresh()
 
 if not st.session_state.get("auth"):
-    st.title("📈 Signal Desk")
+    st.title("Signal Desk")
     st.write("Log in to see today's signals and keep your own portfolio, watchlist and trade history. "
              "Each account only sees its own data.")
     if "login_link" not in st.session_state:
@@ -127,8 +176,8 @@ if not st.session_state.get("auth"):
 AUTH = st.session_state.auth
 
 # ---------------------------------------------------------------- market switcher (each market is its own section)
-st.title("📈 Signal Desk")
-mkt = st.segmented_control("Market", list(E.MARKETS), format_func=lambda k: E.MARKETS[k]["label"],
+st.title("Signal Desk")
+mkt = st.segmented_control("Market", list(E.MARKETS), format_func=lambda k: plain(E.MARKETS[k]["label"]),
                            key="market", default="india", label_visibility="collapsed") or "india"
 M = E.MARKETS[mkt]
 FRAC, SMALL = M["fractional"], M["small"]          # crypto can be bought in fractions; memecoins cost fractions of ₹1
@@ -387,13 +436,13 @@ def do_search():
 with st.sidebar:
     _who = AUTH.get("name") or AUTH.get("email") or "your account"
     a1, a2 = st.columns([3, 2])
-    a1.markdown(f"👤 **{_who}**")
+    a1.markdown(f"**{_who}**")
     a2.button("Log out", on_click=logout, width="stretch")
     st.caption("Holdings, closed trades and watchlists save to your account automatically.")
     if st.session_state.sync_msg:
         _k, _t = st.session_state.sync_msg
-        (st.caption if _k == "ok" else st.error)(("✅ " if _k == "ok" else "") + _t)
-    st.header("⚙️ Settings")
+        (st.caption if _k == "ok" else st.error)(_t)
+    st.subheader("Settings")
     if mkt == "india":
         index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
                                   help="Official NSE index lists, downloaded live")
@@ -409,7 +458,7 @@ with st.sidebar:
     st.subheader("Risk settings")
     conn = st.session_state.conns.get(GRP)
     names = list(X.BROKERS[GRP])
-    with st.expander(f"🔗 Connect your {X.GROUP_LABEL[GRP]}" + (f" · {conn['broker']} ✅" if conn else ""), expanded=not conn):
+    with st.expander(f"Connect your {X.GROUP_LABEL[GRP]}" + (f" · {conn['broker']} connected" if conn else ""), expanded=not conn):
         st.caption(" / ".join(names) + (" - used for Indian stocks and ETFs" if GRP == "in" else
                                         " - used for crypto and memecoins" if GRP == "cx" else " - used for foreign stocks"))
         broker = st.selectbox("Broker", names, key=f"broker_name_{GRP}")
@@ -466,19 +515,19 @@ with st.sidebar:
                      help={"india": "Mon-Fri, 9:15 AM - 3:30 PM IST.", "etf": "Mon-Fri, 9:15 AM - 3:30 PM IST.",
                            "foreign": "Mon-Fri, 9:30 AM - 4 PM New York time (about 8 PM - 2:30 AM IST)."}.get(
                          mkt, "Crypto trades 24/7, so it refreshes all the time.") + " Exchange holidays are not detected.")
-    if st.button("🔄 Refresh all data", width="stretch"):
+    if st.button("Refresh all data", icon=":material/refresh:", width="stretch"):
         st.cache_data.clear()
         st.rerun()
 
     _tl = st.session_state.get("tg_link")
-    with st.expander("📲 Phone alerts (Telegram)" + (" · on ✅" if _tl and _tl.get("chat_id") else "")):
+    with st.expander("Phone alerts (Telegram)" + (" · on" if _tl and _tl.get("chat_id") else "")):
         st.caption("Messages when a stock **turns bullish**, when one of your holdings hits its **stop-loss / target / "
                    "exit signal**, and a **daily summary** at 4:10 PM - even with this page closed. Checked every "
                    "30 min in market hours (crypto every 2 h); exchange holidays are skipped.")
         if not TG_TOKEN:
             st.info("Telegram alerts aren't switched on for this website yet (the owner needs to add the bot).")
         elif _tl and _tl.get("chat_id"):
-            st.success("Alerts go to your Telegram ✅")
+            st.success("Alerts go to your Telegram")
             st.multiselect("New-signal alerts for", list(E.MARKETS), default=_tl.get("markets") or ["india"],
                            format_func=lambda m: E.MARKETS[m]["label"], key="tg_markets", on_change=save_tg_markets,
                            help="Holdings and watchlist alerts come for every market you hold or watch anyway.")
@@ -589,9 +638,9 @@ def load_all():
                 news, nifty, None, None)
     with st.status("Loading market data…", expanded=True) as stt:
         uni, note = c_universe(mkt, index_name)
-        st.write(f"📋 {note}")
+        st.write(note)
         syms = tuple(uni["symbol"])
-        st.write(f"💹 Downloading 2 years of daily prices for {len(syms)} {UNIT}…")
+        st.write(f"Downloading 2 years of daily prices for {len(syms)} {UNIT}…")
         prices, fx = c_prices(syms, M["suffix"], M["usd"])
         if M["usd"] and not fx:
             stt.update(label="Could not get the US$ → ₹ exchange rate", state="error")
@@ -601,9 +650,9 @@ def load_all():
             return None
         funds = {}
         if M["fund"]:
-            st.write(f"🏦 Fundamentals for {len(prices)} {UNIT} (cached 24h; first run takes ~1-2 min)…")
+            st.write(f"Fundamentals for {len(prices)} {UNIT} (cached 24h; first run takes ~1-2 min)…")
             funds = c_funds(tuple(sorted(prices)), M["suffix"])
-        st.write("📰 Reading market news feeds…")
+        st.write("Reading market news feeds…")
         news = c_news(syms, tuple(uni["name"]), M["news"])
         nifty, vix = c_index(M["bench"], M["vix"])
         stt.update(label=f"Loaded {len(prices)} {UNIT} · {len(news)} headlines", state="complete", expanded=False)
@@ -676,29 +725,44 @@ def qty_for(r):
 
 def since_text(r):
     if r.fresh:
-        return "🆕 <b>New today</b> - signal started on the latest trading day"
+        return "New today · started on the latest trading day"
     word = {"STRONG BUY": "Bullish", "BUY": "Bullish", "SELL / EXIT": "Bearish"}.get(r.signal, "Neutral")
     return f"{word} since {r.since.strftime('%d %b')} ({r.sessions} sessions)"
 
 
 def card(r):
-    return f"""<div class='card'><b>{r.symbol}</b> <span class='small'>{r.name[:28]}</span><br>
-{badge(r.signal)} &nbsp; Score <b>{r.score:.0f}</b> <span class='small'>(T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f})</span><br>
-<span class='small'>{since_text(r)}</span><br>
-<span class='small'>LTP</span> ₹{E.px(r.price)} &nbsp;<span class='small'>RSI</span> {r.rsi:.0f}<br>
-🟢 {r.entry}<br>🔴 Stop-loss ₹{E.px(r.stop)} &nbsp; 🎯 ₹{E.px(r.target1)} / ₹{E.px(r.target2)}<br>
-<span class='small'>{qty_text(r)}</span>{earn_html(r.symbol)}</div>"""
+    ext = str(r.entry).startswith("Extended")
+    return f"""<div class='c-top'><span class='c-sym'>{r.symbol}</span>{badge(r.signal)}</div>
+<div class='c-name'>{html.escape(str(r.name))}</div>
+<div class='c-score'><span class='mono c-big'>{r.score:.0f}</span><span class='c-lab'>score</span>
+<span class='mono c-parts' title='Technical · Fundamental · News'>T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f}</span></div>
+<div class='c-since{" new" if r.fresh else ""}'><span class='dot'></span>{since_text(r)}</div>
+<div class='ladder'>
+<div><span>Last · RSI {r.rsi:.0f}</span><b>₹{E.px(r.price)}</b></div>
+<div><span>{"Wait for pullback" if ext else "Entry zone"}</span><b>₹{E.px(r.entry_low)} – {E.px(r.entry_high)}</b></div>
+<div class='st'><span>Stop-loss</span><b>₹{E.px(r.stop)}</b></div>
+<div class='tg'><span>Targets</span><b>₹{E.px(r.target1)} · {E.px(r.target2)}</b></div>
+</div>
+<div class='c-foot'>{qty_text(r)}</div>{earn_html(r.symbol)}"""
+
+
+def show_card(r, where):
+    """A signal card with its Buy button inside the same box."""
+    with st.container(border=True):
+        st.markdown(card(r), unsafe_allow_html=True)
+        if r.signal in ("STRONG BUY", "BUY"):
+            buy_button(r, where)
 
 
 def earn_html(sym):
     n = X.earnings_note(earn.get(sym))
-    return f"<br><span class='small' style='color:#d35400'>{n}</span>" if n else ""
+    return f"<div class='c-warn'>{html.escape(plain(n))}</div>" if n else ""
 
 
 def qty_text(r):
     q = qty_for(r)
     if q > 0:
-        return f"Suggested qty: {fq(q)} (risk ₹{risk_amt:,.0f})"
+        return f"Suggested qty {fq(q)} · risk ₹{risk_amt:,.0f}"
     if r.price > capital and not FRAC:
         return f"1 unit costs ₹{E.px(r.price)} - more than your ₹{capital:,.0f} capital"
     return f"Stop is too far for a ₹{risk_amt:,.0f} risk - 1 share would risk ₹{r.price - r.stop:,.0f}"
@@ -717,12 +781,12 @@ if demo:
 elif market_open():
     nxt = datetime.fromtimestamp(st.session_state["_last_full_run"] + REFRESH_SEC, E.IST).strftime("%I:%M %p")
     if M["hours"] is None:
-        st.info("🌐 **Crypto trades 24/7.** Each daily candle closes at 5:30 AM IST (midnight UTC), so signals can change "
+        st.info("**Crypto trades 24/7.** Each daily candle closes at 5:30 AM IST (midnight UTC), so signals can change "
                 "at any time of day and are most settled just after 5:30 AM. Coins can move 10-20% in a day. "
                 + (f"Next auto-refresh around {nxt}." if auto else "Auto-refresh is off."))
     else:
         close_txt = "the 4 PM New York close (about 2:30 AM IST)" if mkt == "foreign" else "the 3:30 PM close"
-        st.warning(f"📡 **Market is open - signals are provisional.** Today's candle is still forming, so a BUY or SELL "
+        st.warning(f"**Market is open - signals are provisional.** Today's candle is still forming, so a BUY or SELL "
                    f"can change before {close_txt}. "
                    + (f"Next auto-refresh around {nxt} (prices are ~15 min delayed)." if auto else "Auto-refresh is off."))
 
@@ -738,10 +802,10 @@ if VIX_NAME:
 else:
     c2.metric("US$ → ₹", f"₹{E.px(fx)}" if fx else "—")
 c3.metric("Market regime", regime["label"])
-c4.metric("Breadth (>200 DMA)", f"{above200:.0%}")
+c4.metric("Above 200-day avg", f"{above200:.0%}", help="Share of stocks trading above their 200-day moving average")
 c5.metric("News mood", f"{mood:+.2f}", "positive" if mood > 0.05 else ("negative" if mood < -0.05 else "neutral"),
           delta_color="normal" if mood > 0.05 else ("inverse" if mood < -0.05 else "off"))
-c6.metric("Buy / Sell ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY', 0)} / {counts.get('SELL / EXIT', 0)}")
+c6.metric("Buy / exit ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY', 0)} / {counts.get('SELL / EXIT', 0)}")
 for n_ in regime.get("notes", []):
     st.info(n_)
 
@@ -860,7 +924,7 @@ def buy_button(r, where):
     """Buy button under a signal card: adds the stock to My portfolio in one click."""
     held = {str(x).strip().upper() for x in st.session_state.hold["Symbol"].dropna()}
     if r.symbol in held:
-        st.button("✓ In your portfolio", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
+        st.button("In your portfolio", icon=":material/check:", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
         return
     q, tp, why = buy_plan(r, cash_left()[0])
     if q <= 0:
@@ -876,8 +940,8 @@ def buy_button(r, where):
         st.rerun()
 
 
-tab1, tab2, tab3, tab4, tab7, tab6, tab5 = st.tabs(["🎯 Signals", "🔍 Stock analysis", "📰 News", "💼 My portfolio (exit alerts)",
-                                                   "📊 Track record", "🧪 Backtest", "ℹ️ How it works"])
+tab1, tab2, tab3, tab4, tab7, tab6, tab5 = st.tabs(["Signals", "Stock analysis", "News", "My portfolio",
+                                                   "Track record", "Backtest", "How it works"])
 
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
@@ -889,34 +953,35 @@ with tab1:
 
     wl = st.session_state.watch.get(mkt, [])
     if wl:
-        st.subheader(f"⭐ Your watchlist ({len(wl)})")
+        st.subheader(f"Your watchlist · {len(wl)}")
         cols = st.columns(3)
         for i, s in enumerate(wl):
             with cols[i % 3]:
                 r = by_sym.get(s)
-                if r is None:
-                    st.markdown(f"<div class='card'><b>{s}</b><br><span class='small'>No price data right now"
-                                f"{' (demo mode only has sample symbols)' if demo else ''}.</span></div>", unsafe_allow_html=True)
-                else:
-                    st.markdown(card(r), unsafe_allow_html=True)
-                    if r.signal in ("STRONG BUY", "BUY"):
-                        buy_button(r, "watch")
-                st.button("Remove ☆", key=f"unwatch_{s}", on_click=watch_toggle, args=(s,), width="stretch")
+                with st.container(border=True):
+                    if r is None:
+                        st.markdown(f"<div class='c-top'><span class='c-sym'>{s}</span></div><div class='c-since'>"
+                                    f"No price data right now{' - demo mode only has sample symbols' if demo else ''}</div>",
+                                    unsafe_allow_html=True)
+                    else:
+                        st.markdown(card(r), unsafe_allow_html=True)
+                        if r.signal in ("STRONG BUY", "BUY"):
+                            buy_button(r, "watch")
+                    st.button("Remove from watchlist", key=f"unwatch_{s}", on_click=watch_toggle, args=(s,), width="stretch")
         st.divider()
 
-    st.subheader(f"🆕 Turned bullish today ({day})")
+    st.subheader(f"Turned bullish today · {day}")
     if fresh_buys:
         cols = st.columns(3)
         for i, r in enumerate(fresh_buys[:9]):
             with cols[i % 3]:
-                st.markdown(card(r), unsafe_allow_html=True)
-                buy_button(r, "new")
+                show_card(r, "new")
         if len(fresh_buys) > 9:
             st.caption(f"+{len(fresh_buys) - 9} more - tick 'Only new today' in the screener below to see all.")
     else:
         st.write(f"No stock turned bullish on {day}. The ideas below have been bullish for a few days already.")
     if fresh_exits:
-        st.caption("🔻 Turned bearish today: " + ", ".join(r.symbol for r in fresh_exits[:20]) +
+        st.caption("Turned bearish today: " + ", ".join(r.symbol for r in fresh_exits[:20]) +
                    (" …" if len(fresh_exits) > 20 else "") + " - check these if you hold them.")
 
     buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and not r.fresh and ok(r)][:6]
@@ -928,8 +993,7 @@ with tab1:
     cols = st.columns(3)
     for i, r in enumerate(buys):
         with cols[i % 3]:
-            st.markdown(card(r), unsafe_allow_html=True)
-            buy_button(r, "top")
+            show_card(r, "top")
 
     sells = [r for r in results if r.signal == "SELL / EXIT"]
     with st.expander(f"Weakest stocks - avoid / exit ({len(sells)})"):
@@ -956,7 +1020,7 @@ with tab1:
         "Target 1": st.column_config.NumberColumn(format=PXF), "Target 2": st.column_config.NumberColumn(format=PXF),
         "Since": st.column_config.DateColumn(format="DD MMM"), "Days": st.column_config.NumberColumn(help="Trading sessions the signal has lasted"),
     })
-    st.download_button("⬇️ Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
+    st.download_button("Download signals (CSV)", view.to_csv(index=False).encode(), "nse_signals.csv", "text/csv")
 
 # ---------------------------------------------------------------- tab 2: stock
 BROKER_WEB = {"Zerodha (Kite)": "https://kite.zerodha.com/", "Groww": "https://groww.in/stocks/user/explore",
@@ -1024,7 +1088,7 @@ def save_kite_key():
 
 def order_ticket(r):
     """Everything needed to place the trade in your broker app, with copy buttons, plus the Kite button."""
-    st.markdown("#### 🧾 Place this trade in your broker app")
+    st.markdown("#### Place this trade in your broker app")
     q, tp, why = buy_plan(r, cash_left()[0])
     if r.signal not in ("STRONG BUY", "BUY"):
         st.caption(f"The model says **{r.signal}** for {r.symbol} right now, so there's no buy ticket. "
@@ -1080,7 +1144,7 @@ def order_ticket(r):
         st.markdown(GTT_HOWTO[bk])
         st.caption("Tap the copy icon on any box above to copy the number. Prices move - re-check the limit price "
                    "before you place it.")
-    if st.button(f"✅ I placed it - add {fq(q)} {sym} to My portfolio", key=f"ticket_add_{sym}", width="stretch"):
+    if st.button(f"I placed it - add {fq(q)} {sym} to My portfolio", icon=":material/check:", key=f"ticket_add_{sym}", width="stretch"):
         buy_now(r, q, tp)
         st.rerun()
 
@@ -1092,7 +1156,7 @@ with tab2:
     s1, s2 = st.columns([4, 1])
     s1.text_input("Search any symbol", key=f"search_{mkt}", placeholder=hint, label_visibility="collapsed",
                   on_change=do_search)
-    s2.button("🔎 Analyse", on_click=do_search, width="stretch")
+    s2.button("Analyse", on_click=do_search, width="stretch")
     if not_found:
         st.error(f"No price data for {', '.join(not_found)} on Yahoo Finance. Check the symbol "
                  f"(it needs about 3 months of trading history).")
@@ -1104,20 +1168,20 @@ with tab2:
     want = st.session_state.get(f"pick_{mkt}")
     wset = set(st.session_state.watch.get(mkt, []))
     pick = st.selectbox("Choose a stock", opts, index=opts.index(want) if want in opts else 0,
-                        format_func=lambda s: f"{'⭐ ' if s in wset else ''}"
+                        format_func=lambda s: f"{'★ ' if s in wset else ''}"
                                               f"{s} - {by_sym[s].name} ({by_sym[s].signal})")
     r, d = by_sym[pick], ind[pick].iloc[-250:]
     h1, h2 = st.columns([5, 1])
     h1.markdown(f"### {r.symbol} · {r.name} &nbsp; {badge(r.signal)}", unsafe_allow_html=True)
     inw = pick in st.session_state.watch.get(mkt, [])
-    h2.button("★ Watching" if inw else "☆ Add to watchlist", on_click=watch_toggle, args=(pick,), width="stretch",
+    h2.button("On your watchlist" if inw else "Add to watchlist", icon=":material/star:" if inw else ":material/star_border:", on_click=watch_toggle, args=(pick,), width="stretch",
               help="Remove from watchlist" if inw else "Shows this at the top of Signals"
                    + " and saves it to your account")
     st.markdown(f"<span class='small'>{since_text(r)} · prices up to {r.asof.strftime('%d %b %Y')}"
                 + (" · not in this market's list (added by search)" if pick not in UNI_SYMS else "")
                 + "</span>", unsafe_allow_html=True)
     if X.earnings_note(earn.get(pick)):
-        st.warning(X.earnings_note(earn.get(pick)) + ". A stop-loss can't protect you from a gap on results day.")
+        st.warning(plain(X.earnings_note(earn.get(pick))) + ". A stop-loss can't protect you from a gap on results day.")
     m = st.columns(6)
     m[0].metric("Price", f"₹{E.px(r.price)}", f"{r.chg1d:+.2%}")
     m[1].metric("Overall score", f"{r.score:.0f}/100")
@@ -1222,7 +1286,7 @@ with tab2:
         st.write("No recent headlines found.")
     for n in allnews:
         s = n["sentiment"]
-        dot = "🟢" if s > 0.15 else ("🔴" if s < -0.15 else "⚪")
+        dot = mood_dot(s)
         t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
         link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
         st.markdown(f"{dot} {link}  \n<span class='small'>{n['source']} · {t} · sentiment {s:+.2f}</span>", unsafe_allow_html=True)
@@ -1239,7 +1303,7 @@ with tab3:
         if only_tagged and not n.get("symbols"):
             continue
         s = n["sentiment"]
-        dot = "🟢" if s > 0.15 else ("🔴" if s < -0.15 else "⚪")
+        dot = mood_dot(s)
         t = n["time"].astimezone(E.IST).strftime("%d %b %H:%M") if n["time"] else ""
         tags = " ".join(f"`{x}`" for x in n.get("symbols", []))
         link = f"[{n['title']}]({n['link']})" if str(n.get("link", "")).startswith("http") else n["title"]
@@ -1274,11 +1338,11 @@ with tab4:
                                            "Buy date": st.column_config.DateColumn(format="DD MMM YYYY",
                                                                                    help="Needed for the tax report (short vs long term)")})
     b1, b2 = st.columns(2)
-    if b1.button("💾 Save holdings"):
+    if b1.button("Save holdings"):
         set_holdings(edited)
         st.success("Saved to your account." if st.session_state.sync_msg and st.session_state.sync_msg[0] == "ok"
                    else "Could not save - see the message at the top of the sidebar.")
-    b2.download_button("⬇️ Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
+    b2.download_button("Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
 
     rows, missing = [], []
     extra = [str(s).strip().upper() for s in edited["Symbol"].dropna() if str(s).strip().upper() not in ind]
@@ -1331,14 +1395,14 @@ with tab4:
              "Stop loss": PXS, "Take profit": PXS}, na_rep="—"),
             hide_index=True, width="stretch")
 
-        soon = [f"{s} ({X.earnings_note(earn.get(s)).split(' - ')[0].replace('📅 Results ', '')})"
+        soon = [f"{s} ({plain(X.earnings_note(earn.get(s))).split(' - ')[0].replace('Results ', '')})"
                 for s in out["Symbol"] if X.earnings_note(earn.get(s))]
         if soon:
-            st.warning("📅 Results coming up: " + ", ".join(soon) + ". Prices can gap past your stop-loss on results day - "
+            st.warning("Results coming up: " + ", ".join(soon) + ". Prices can gap past your stop-loss on results day - "
                        "consider booking some profit or reducing size before.")
 
         # ---- risk overview
-        with st.expander("🛡️ Risk overview", expanded=False):
+        with st.expander("Risk overview", expanded=False):
             rk = out.copy()
             rk["Value"] = rk["LTP"] * rk["Qty"]
             stop_used = pd.to_numeric(rk["Stop loss"], errors="coerce")
@@ -1371,7 +1435,7 @@ with tab4:
             if nostop:
                 warn.append("no stop-loss set for " + ", ".join(nostop) + " (the trailing stop is used here)")
             for w_ in warn:
-                st.warning("⚠️ " + w_[0].upper() + w_[1:] + ".")
+                st.warning(w_[0].upper() + w_[1:] + ".")
             if not warn:
                 st.success("No concentration or risk warnings.")
             if len(sec) and tot_val:
@@ -1396,11 +1460,11 @@ with tab4:
         st.caption("One click sells the whole position (Book profit sells half) at your stop-loss / take-profit level if it "
                    "was hit, otherwise at the latest price, and moves it to Closed trades. **It does not sell at your broker** - "
                    "place the sell order in Groww / Upstox too.")
-        icon = {"EXIT": "🔴", "BOOK PARTIAL PROFIT": "🟠", "REVIEW": "🟡", "HOLD": "🟢"}
+        icon = {"EXIT": "neg", "BOOK PARTIAL PROFIT": "amb", "REVIEW": "amb", "HOLD": "pos"}
         for i, r in out.iterrows():
             c1, c2 = st.columns([4, 1])
-            c1.markdown(f"{icon.get(r['Action'], '⚪')} **{r['Symbol']}** · {fq(r['Qty'])} @ ₹{E.px(r['Buy'])} → LTP ₹{E.px(r['LTP'])} "
-                        f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action']}")
+            c1.markdown(f"<span class='dot {icon.get(r['Action'], '')}'></span>**{r['Symbol']}** · {fq(r['Qty'])} @ ₹{E.px(r['Buy'])} → LTP ₹{E.px(r['LTP'])} "
+                        f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action'].capitalize()}", unsafe_allow_html=True)
             full = float(r["Qty"]) if FRAC else int(r["Qty"])
             half = r["Action"] == "BOOK PARTIAL PROFIT" and full > (0.0002 if FRAC else 1)
             qty = (qround(full / 2) or full) if half else full
@@ -1430,7 +1494,7 @@ with tab4:
     if le:
         u1, u2 = st.columns([4, 1])
         u1.caption(f"Last sale: {le['text']}. Pressed by mistake? Undo puts it back.")
-        if u2.button("↩️ Undo", width="stretch", key=f"undo_{st.session_state.hold_ver}"):
+        if u2.button("Undo", icon=":material/undo:", width="stretch", key=f"undo_{st.session_state.hold_ver}"):
             st.session_state.closed = st.session_state.closed[:le["n_closed"]]
             st.session_state.last_exit = None
             set_holdings(le["hold"])
@@ -1449,7 +1513,7 @@ with tab4:
             "Buy": st.column_config.NumberColumn(format=PXF), "Sell": st.column_config.NumberColumn(format=PXF),
             "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"), "Return %": st.column_config.NumberColumn(format="%+.1f")})
         d1, d2 = st.columns(2)
-        d1.download_button("⬇️ Download closed trades CSV", cl.to_csv(index=False).encode(), "closed_trades.csv", "text/csv")
+        d1.download_button("Download closed trades CSV", cl.to_csv(index=False).encode(), "closed_trades.csv", "text/csv")
         if d2.button("Clear closed trades"):
             st.session_state.closed = []
             persist()
@@ -1457,7 +1521,7 @@ with tab4:
         st.caption("Closed trades are saved to your account. Download the CSV if you want your own copy.")
 
         # ---- tax report
-        with st.expander("🧾 Tax report (estimate, India)"):
+        with st.expander("Tax report (estimate, India)"):
             cl_dates = pd.to_datetime(cl["Exit date"], errors="coerce", dayfirst=True)
             fys = sorted({(d.year if d.month >= 4 else d.year - 1) for d in cl_dates.dropna()}, reverse=True)
             t1, t2 = st.columns(2)
@@ -1479,7 +1543,7 @@ with tab4:
                     "Est. tax ₹": st.column_config.NumberColumn(format="₹%.0f")})
                 st.dataframe(rows_t, hide_index=True, width="stretch",
                              column_config={"Gain ₹": st.column_config.NumberColumn(format="₹%.0f")})
-                st.download_button("⬇️ Download tax report (CSV)", rows_t.to_csv(index=False).encode(),
+                st.download_button("Download tax report (CSV)", rows_t.to_csv(index=False).encode(),
                                    f"tax_{mkt}_{fy}.csv", "text/csv")
                 if (rows_t["Days held"].isna()).any():
                     st.warning("Some trades have no buy date - add the **Buy date** in your holdings before selling "
@@ -1522,7 +1586,7 @@ with tab4:
         if len(sugg) == 5:
             break
     if blocked:
-        st.caption("🛡️ Skipped by your risk limits: " + ", ".join(blocked[:8]) + (" …" if len(blocked) > 8 else "")
+        st.caption("Skipped by your risk limits: " + ", ".join(blocked[:8]) + (" …" if len(blocked) > 8 else "")
                    + ". Change them under Risk settings in the sidebar.")
     if not sugg:
         st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
@@ -1531,11 +1595,11 @@ with tab4:
             c1, c2 = st.columns([4, 1])
             stretched = r.price > r.entry_high
             c1.markdown(
-                f"{'🆕 ' if r.fresh else ''}**{r.symbol}** {badge(r.signal)} · score {r.score:.0f}<br>"
+                f"**{r.symbol}** {badge(r.signal)}{' · new today' if r.fresh else ''} · score {r.score:.0f}<br>"
                 f"Buy **{fq(q)}** @ **₹{E.px(r.price)}** = ₹{q * r.price:,.0f} · Stop-loss **₹{E.px(r.stop)}** "
                 f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{E.px(tp)}** "
                 f"(+₹{q * (tp - r.price):,.0f})"
-                + (f"<br><span class='small'>⚠️ Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
+                + (f"<br><span class='c-warn'>Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else "")
                 + earn_html(r.symbol),
                 unsafe_allow_html=True)
@@ -1578,8 +1642,8 @@ with tab7:
             k[4].metric("Target / stop hit", f"{sm['target']} / {sm['stop']}")
             if sm["closed"] < 20:
                 st.caption("Fewer than 20 finished signals - too few to judge yet. Treat these numbers as early.")
-            lab = {"open": "⏳ Open", "target": "🎯 Target hit", "stop": "🛑 Stop hit", "timeout": f"⌛ {X.TRACK_DAYS} days up"}
-            show = tdf.assign(Result=tdf["status"].map(lab), Market=tdf["market"].map(lambda m: E.MARKETS[m]["label"]))
+            lab = {"open": "Open", "target": "Target hit", "stop": "Stop hit", "timeout": f"{X.TRACK_DAYS} days up"}
+            show = tdf.assign(Result=tdf["status"].map(lab), Market=tdf["market"].map(lambda m: plain(E.MARKETS[m]["label"])))
             show = show.rename(columns={"symbol": "Symbol", "signal": "Signal", "score": "Score", "date": "Signal date",
                                         "entry": "Price then", "stop": "Stop", "target": "Target", "exit": "Price now / exit",
                                         "exit_date": "Exit date", "ret": "Return %", "days": "Days"})
@@ -1665,11 +1729,11 @@ with tab6:
             msg = (f"The strategy returned **{s_['total']:+.1%}** ({s_['cagr']:+.1%} a year) against **{n_['total']:+.1%}** "
                    f"for simply holding {BENCH_THE}. Worst fall from a peak: **{s_['maxdd']:.1%}** vs {n_['maxdd']:.1%}.")
             if beat and s_["total"] > 0:
-                st.success(f"✅ Made money and beat {BENCH_THE}. " + msg)
+                st.success(f"Made money and beat {BENCH_THE}. " + msg)
             elif beat:
-                st.warning(f"⚠️ Lost money, but less than {BENCH_THE}. " + msg)
+                st.warning(f"Lost money, but less than {BENCH_THE}. " + msg)
             else:
-                st.error(f"❌ Did not beat simply holding {BENCH_THE}. " + msg)
+                st.error(f"Did not beat simply holding {BENCH_THE}. " + msg)
         k = st.columns(6)
         k[0].metric("Final value", f"₹{eq['Strategy'].iloc[-1]:,.0f}", f"{s_['total']:+.1%}")
         k[1].metric("Return per year", f"{s_['cagr']:+.1%}", f"{BENCH_NAME} {n_['cagr']:+.1%}" if n_ else None, delta_color="off")
@@ -1728,9 +1792,9 @@ with tab6:
                                         "P&L ₹": st.column_config.NumberColumn(format="₹%.0f"),
                                         "Return %": st.column_config.NumberColumn(format="%+.1f"),
                                         "R multiple": st.column_config.NumberColumn(format="%+.2f")})
-            st.download_button("⬇️ Download trades (CSV)", tr.to_csv(index=False).encode(), "backtest_trades.csv", "text/csv")
+            st.download_button("Download trades (CSV)", tr.to_csv(index=False).encode(), "backtest_trades.csv", "text/csv")
 
-        with st.expander("⚠️ Read before trusting these numbers"):
+        with st.expander("Read before trusting these numbers"):
             st.markdown("""
 - **Survivorship bias:** it tests today's index members. Stocks that crashed and left the index over these years are missing,
   so results look **better than reality**.
@@ -1753,16 +1817,16 @@ ETFs and coins have no company fundamentals, so their score uses technicals and 
 in fractions (down to 0.0001 of a coin); memecoins are very volatile - size small.
 
 ### Tools
-- **⭐ Watchlist & search** - in *Stock analysis*, search any symbol (even ones outside the list) and add it to your
+- **Watchlist and search** - in *Stock analysis*, search any symbol (even ones outside the list) and add it to your
   watchlist; watched symbols appear at the top of *Signals* with a Buy button when they turn bullish.
-- **👤 Your account** - log in with GitHub or an email link. Holdings, closed trades and watchlists for every market
+- **Your account** - log in with GitHub or an email link. Holdings, closed trades and watchlists for every market
   save to your account automatically and nobody else can see them; log in on another device to get them there.
-- **📊 Track record** - the Telegram alert robot records every new BUY signal when it happens and scores it later
+- **Track record** - the Telegram alert robot records every new BUY signal when it happens and scores it later
   (target hit, stop-loss hit, or closed after 20 trading days), so you can see how the signals really do.
-- **🛡️ Risk limits** (sidebar) - Buy buttons respect a cap on total risk and on how much goes into one sector.
-- **📲 Telegram alerts** (sidebar) - phone messages for new buy signals and exits, run by GitHub even when this page is closed.
-- **📅 Results-day warning** - stocks with quarterly results in the next 14 days are flagged on cards and in your portfolio.
-- **🛡️ Risk overview** and **🧾 Tax report** - in *My portfolio*.
+- **Risk limits** (sidebar) - Buy buttons respect a cap on total risk and on how much goes into one sector.
+- **Telegram alerts** (sidebar) - phone messages for new buy signals and exits, run by GitHub even when this page is closed.
+- **Results-day warning** - stocks with quarterly results in the next 14 days are flagged on cards and in your portfolio.
+- **Risk overview** and **Tax report** - in *My portfolio*.
 - **Intraday charts** - 15-minute and 5-minute candles with VWAP in *Stock analysis*, for timing entries.
 - **Brokers** - Indian stocks & ETFs: Groww, Upstox, Angel One, Zerodha, Dhan · Foreign stocks: Alpaca ·
   Crypto & memecoins: CoinDCX, WazirX, Binance. All read-only (balance only).
@@ -1789,7 +1853,7 @@ and scored with a finance-tuned sentiment model (e.g. *upgrade, order win, profi
 | HOLD / WATCH | everything else |
 
 **New today vs since** - the app replays each stock's signal over recent days (price-based parts change daily; fundamentals and news
-are held at today's values) to find when the current bullish / neutral / bearish run began. **🆕 New today** means it started on the
+are held at today's values) to find when the current bullish / neutral / bearish run began. **New today** means it started on the
 latest trading day; "Bullish since 4 Dec" means the stock has qualified every day since then.
 
 **Entry / exit plan** - buy zone near price (or wait for a pullback to the 20-EMA if the stock is stretched more than 1 ATR above it).
@@ -1799,6 +1863,6 @@ capped at 20% of capital per stock.
 **Exit alerts for holdings** - max-loss hit, close below the chandelier trailing stop (22-day high − 3×ATR), Supertrend turning bearish,
 below 50-DMA with negative MACD, RSI > 78 with profit, your profit target reached, negative news, or the model turning SELL.
 
-⚠️ **This is an educational screening tool, not investment advice.** Signals are rule-based and will often be wrong; data can be delayed
+**This is an educational screening tool, not investment advice.** Signals are rule-based and will often be wrong; data can be delayed
 or missing. Always confirm with your own research or a SEBI-registered adviser, and never risk money you can't afford to lose.
 """)
