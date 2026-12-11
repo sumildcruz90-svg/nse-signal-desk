@@ -1,0 +1,23 @@
+# Signal Desk look: graphite surfaces, one amber accent, green/red only for up/down and buy/sell.
+[theme]
+base = "dark"
+primaryColor = "#d9a441"
+backgroundColor = "#141415"
+secondaryBackgroundColor = "#1f1f21"
+textColor = "#ededed"
+linkColor = "#d9a441"
+borderColor = "#2a2a2d"
+greenColor = "#4cc38a"
+redColor = "#e5484d"
+font = "IBM Plex Sans:https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+codeFont = "IBM Plex Mono:https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap"
+headingFontWeights = 500
+headingFontSizes = ["2rem", "1.5rem", "1.25rem", "1.0625rem", "1rem", "0.9375rem"]
+metricValueFontWeight = 500
+metricValueFontSize = "1.75rem"
+baseRadius = "10px"
+buttonRadius = "8px"
+
+[theme.sidebar]
+backgroundColor = "#0f0f10"
+secondaryBackgroundColor = "#1a1a1c"
