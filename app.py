@@ -432,11 +432,22 @@ def tg_check():
         st.session_state.tg_msg = ("err", str(e))
 
 
+def mkt_keys(vals):
+    """Market codes ('india', 'crypto'...) from codes or from on-screen names, with or without emoji."""
+    out = []
+    for v in vals or []:
+        k = v if v in E.MARKETS else next((k for k, m in E.MARKETS.items()
+                                           if v in (m["label"], plain(m["label"]))), None)
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
 def save_tg_markets():
     try:
         tl = st.session_state.tg_link
         st.session_state.tg_link = X.save_alert_link(ensure_fresh(), link_code=tl["link_code"],
-                                                     markets=st.session_state.tg_markets or [])
+                                                     markets=mkt_keys(st.session_state.tg_markets))
     except X.SyncError as e:
         st.session_state.tg_msg = ("err", str(e))
 
@@ -586,7 +597,7 @@ with st.sidebar:
             st.info("Telegram alerts aren't switched on for this website yet (the owner needs to add the bot).")
         elif _tl and _tl.get("chat_id"):
             st.success("Alerts go to your Telegram")
-            st.multiselect("New-signal alerts for", list(E.MARKETS), default=_tl.get("markets") or ["india"],
+            st.multiselect("New-signal alerts for", list(E.MARKETS), default=mkt_keys(_tl.get("markets")) or ["india"],
                            format_func=lambda m: plain(E.MARKETS[m]["label"]), key="tg_markets", on_change=save_tg_markets,
                            help="Holdings and watchlist alerts come for every market you hold or watch anyway.")
             b1, b2 = st.columns(2)
