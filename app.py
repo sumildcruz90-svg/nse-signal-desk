@@ -818,9 +818,13 @@ def qty_text(r):
     q = qty_for(r)
     if q > 0:
         return f"Suggested qty {fq(q)} · risk ₹{risk_amt:,.0f}"
-    if r.price > capital and not FRAC:
-        return f"1 unit costs ₹{E.px(r.price)} - more than your ₹{capital:,.0f} capital"
-    return f"Stop is too far for a ₹{risk_amt:,.0f} risk - 1 share would risk ₹{r.price - r.stop:,.0f}"
+    c = capital_needed(r)
+    if c is None:
+        return "Stop-loss is above the price - no buy"
+    if (r.price - r.stop) * 100 / risk_pct >= r.price:          # the stop distance, not the price, sets the bar
+        return (f"1 share risks ₹{r.price - r.stop:,.0f} to its stop · at {risk_pct:g}% risk per trade that needs "
+                f"₹{c:,.0f} capital (you have ₹{capital:,.0f})")
+    return f"1 share costs ₹{E.px(r.price)} · needs ₹{c:,.0f} capital (you have ₹{capital:,.0f})"
 
 
 # ---------------------------------------------------------------- header
@@ -943,6 +947,39 @@ def exposure(dfh=None):
     return risk, sec
 
 
+def capital_needed(r):
+    """Smallest trading capital (rounded up to ₹500) at which the sizing rules allow buying the smallest amount
+    (1 share, or 0.0001 of a coin): enough cash after your holdings, risk per trade, the 20% per-stock cap,
+    and the total-risk and sector limits. None if no amount of capital would help (stop above the price)."""
+    unit = 0.0001 if FRAC else 1
+    cost, risk = r.price * unit, (r.price - r.stop) * unit
+    if risk <= 0:
+        return None
+    _, invested = cash_left()
+    open_risk, sec = exposure()
+    s_used = sec.get(r.sector, 0.0) if (M["kind"] == "stock" and r.sector != "Unknown") else None
+
+    def ok(c):
+        return (c - invested >= cost and c * risk_pct / 100 >= risk and c * (1.0 if c < 50_000 else 0.20) >= cost
+                and c * risk_cap - open_risk >= risk and (s_used is None or c * sector_cap - s_used >= cost))
+
+    c = max(cost + invested, risk * 100 / risk_pct, (risk + open_risk) / max(risk_cap, 1e-9),
+            (cost + s_used) / max(sector_cap, 1e-9) if s_used is not None else 0.0)
+    if c >= 50_000:
+        c = max(c, 5 * cost)
+    c = math.ceil(c / 500) * 500
+    for _ in range(400):
+        if ok(c):
+            return c
+        c += 500 if c < 50_000 else math.ceil(c * 0.01 / 500) * 500
+    return None
+
+
+def need_text(r):
+    c = capital_needed(r)
+    return f"Needs ₹{c:,.0f} capital" if c else "Can't afford with your capital"
+
+
 def buy_plan(r, cash):
     """(quantity, take-profit, why-not) for buying now at the latest price. Respects your per-trade risk,
     cash, the 20% per-stock cap, and the total-risk and sector caps in the sidebar."""
@@ -957,11 +994,12 @@ def buy_plan(r, cash):
     tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per
     why = None
     if q <= 0:
-        why = ("Total-risk limit reached" if limits["risk"] < 1 and limits["risk"] <= min(limits.values()) + 1e-9 else
-               f"{r.sector} sector limit reached" if limits["sector"] < 1 and limits["sector"] <= min(limits.values()) + 1e-9 else
-               "Can't afford with your capital")
-        if FRAC and why == "Can't afford with your capital" and min(limits.values()) > 0:
-            why = "Amount too small"
+        # A limit is only "reached" when your current holdings use it up; otherwise the fix is more capital.
+        why = ("Total-risk limit reached" if open_risk > 0 and limits["risk"] < 1
+               and limits["risk"] <= min(limits.values()) + 1e-9 else
+               f"{r.sector} sector limit reached" if sec.get(r.sector, 0.0) > 0 and limits["sector"] < 1
+               and limits["sector"] <= min(limits.values()) + 1e-9 else
+               need_text(r))
     return max(q, 0), tp, why
 
 
@@ -984,7 +1022,11 @@ def buy_button(r, where):
     q, tp, why = buy_plan(r, cash_left()[0])
     if q <= 0:
         st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
-                  help="Change the limits under Risk settings in the sidebar." if "limit" in why else None)
+                  help="Change the limits under Risk settings in the sidebar." if "limit" in why else
+                  (f"Your trading capital is ₹{capital:,.0f}. With ₹{capital_needed(r):,.0f} the sizing rules (cash after "
+                   f"your holdings, {risk_pct:g}% risk per trade, the per-stock cap and your risk limits) would allow "
+                   f"buying {'0.0001' if FRAC else '1'}. Change it under Trading capital in the sidebar."
+                   if why.startswith("Needs") else None))
         return
     if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
                  type="primary", width="stretch",
@@ -1150,7 +1192,8 @@ def order_ticket(r):
                    "It will appear here when the signal turns BUY.")
         return
     if q <= 0:
-        st.warning(f"No buy right now: {why}.")
+        st.warning(f"No buy right now: {why}" + (f" - you have ₹{capital:,.0f}. Raise Trading capital in the sidebar "
+                   "to see the order." if why.startswith("Needs") else "."))
         return
     price, stop, target = tick(r.price), tick(r.stop), tick(tp)
     sym = r.symbol
