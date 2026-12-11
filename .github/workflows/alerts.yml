@@ -1,6 +1,6 @@
 # Telegram alerts for Signal Desk. Setup: sidebar → "📲 Phone alerts (Telegram)" on the website.
-# Needs repository secrets TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (and SYNC_CODE for holding alerts).
-# Optional repository variable ALERT_MARKETS, e.g. "india,crypto" (default: india).
+# Needs repository secret TELEGRAM_BOT_TOKEN, and SUPABASE_SERVICE_KEY to alert every website account that linked
+# Telegram. TELEGRAM_CHAT_ID + SYNC_CODE (+ variable ALERT_MARKETS) keep the original single-owner setup working.
 name: Telegram alerts
 
 on:
@@ -64,6 +64,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           SYNC_CODE: ${{ secrets.SYNC_CODE }}
           ALERT_MARKETS: ${{ vars.ALERT_MARKETS || 'india' }}
           SCHEDULE: ${{ github.event.schedule }}
