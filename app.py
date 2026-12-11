@@ -27,7 +27,12 @@ st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap');
 .block-container{padding-top:4rem;max-width:1440px}
-.mono,[data-testid="stMetricValue"]{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+/* columns wrap instead of squeezing on medium screens */
+[data-testid="stMain"] [data-testid="stHorizontalBlock"]{flex-wrap:wrap}
+[data-testid="stMain"] [data-testid="stColumn"]{min-width:min(140px,100%)}
+[data-testid="stMain"] [data-testid="stColumn"]:has(.c-top){min-width:min(240px,100%)}
+.mono{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+[data-testid="stMetricValue"]{font-variant-numeric:tabular-nums}
 .small{font-size:13px;color:#a1a1a6}
 .muted{color:#85858b}
 /* primary buttons: off-white with dark text, never an alarm colour */
@@ -46,10 +51,10 @@ button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .
 .c-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .c-sym{font-weight:500;font-size:15px;letter-spacing:.01em}
 .c-name{font-size:13px;color:#85858b;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-score{display:flex;align-items:baseline;gap:8px;margin-top:12px}
+.c-score{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:8px;margin-top:12px}
 .c-big{font-size:28px;line-height:1;font-weight:500}
 .c-lab{font-size:13px;color:#a1a1a6}
-.c-parts{font-size:12px;color:#85858b;margin-left:auto}
+.c-parts{font-size:12px;color:#85858b;margin-left:auto;white-space:nowrap}
 .c-since{font-size:13px;color:#a1a1a6;margin-top:8px}
 .c-since.new{color:#ededed}
 .dot{display:inline-block;width:6px;height:6px;border-radius:3px;margin-right:8px;vertical-align:2px;background:#85858b}
@@ -59,9 +64,8 @@ button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .
 .ladder{margin:12px 0 0;display:flex;flex-direction:column;gap:2px}
 .ladder div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:4px 0 4px 10px;
   border-left:2px solid rgba(237,237,237,.12);font-size:13px}
-.ladder span{color:#85858b}
-.ladder b{font-weight:400;font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;
-  color:#ededed;text-align:right}
+.ladder span{color:#85858b;white-space:nowrap}
+.ladder b{font-weight:400;font-variant-numeric:tabular-nums;color:#ededed;text-align:right;white-space:nowrap}
 .ladder .st{border-left-color:#e5484d}.ladder .st b{color:#e5484d}
 .ladder .tg{border-left-color:#4cc38a}.ladder .tg b{color:#4cc38a}
 .c-foot{font-size:12px;color:#85858b;margin:12px 0 4px}
@@ -738,12 +742,12 @@ def card(r):
 <span class='mono c-parts' title='Technical · Fundamental · News'>T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f}</span></div>
 <div class='c-since{" new" if r.fresh else ""}'><span class='dot'></span>{since_text(r)}</div>
 <div class='ladder'>
-<div><span>Last · RSI {r.rsi:.0f}</span><b>₹{E.px(r.price)}</b></div>
-<div><span>{"Wait for pullback" if ext else "Entry zone"}</span><b>₹{E.px(r.entry_low)} – {E.px(r.entry_high)}</b></div>
-<div class='st'><span>Stop-loss</span><b>₹{E.px(r.stop)}</b></div>
+<div><span>Last</span><b>₹{E.px(r.price)}</b></div>
+<div><span>{"Pullback to" if ext else "Entry"}</span><b>₹{E.px(r.entry_low)}–{E.px(r.entry_high)}</b></div>
+<div class='st'><span>Stop</span><b>₹{E.px(r.stop)}</b></div>
 <div class='tg'><span>Targets</span><b>₹{E.px(r.target1)} · {E.px(r.target2)}</b></div>
 </div>
-<div class='c-foot'>{qty_text(r)}</div>{earn_html(r.symbol)}"""
+<div class='c-foot'>{qty_text(r)} · RSI {r.rsi:.0f}</div>{earn_html(r.symbol)}"""
 
 
 def show_card(r, where):
@@ -802,7 +806,7 @@ if VIX_NAME:
 else:
     c2.metric("US$ → ₹", f"₹{E.px(fx)}" if fx else "—")
 c3.metric("Market regime", regime["label"])
-c4.metric("Above 200-day avg", f"{above200:.0%}", help="Share of stocks trading above their 200-day moving average")
+c4.metric("Above 200-DMA", f"{above200:.0%}", help="Share of stocks trading above their 200-day moving average")
 c5.metric("News mood", f"{mood:+.2f}", "positive" if mood > 0.05 else ("negative" if mood < -0.05 else "neutral"),
           delta_color="normal" if mood > 0.05 else ("inverse" if mood < -0.05 else "off"))
 c6.metric("Buy / exit ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY', 0)} / {counts.get('SELL / EXIT', 0)}")
