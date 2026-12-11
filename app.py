@@ -70,6 +70,7 @@ button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .
 .ladder .tg{border-left-color:#4cc38a}.ladder .tg b{color:#4cc38a}
 .c-foot{font-size:12px;color:#85858b;margin:12px 0 4px}
 .c-warn{font-size:12px;color:#d9a441;margin-top:4px}
+[class*="st-key-hidden_"]{display:none}
 </style>""", unsafe_allow_html=True)
 
 # Plotly: scroll wheel zooms, drag pans, double-click resets
@@ -488,6 +489,9 @@ def do_search():
     st.session_state[f"pick_{mkt}"] = s
     st.session_state[f"search_{mkt}"] = ""
 
+_ua = (st.context.headers.get("User-Agent") or "") if hasattr(st, "context") else ""
+IS_PHONE = any(k in _ua for k in ("iPhone", "Android", "Mobile", "iPod")) and "iPad" not in _ua
+
 with st.sidebar:
     _who = AUTH.get("name") or AUTH.get("email") or "your account"
     a1, a2 = st.columns([3, 2])
@@ -497,23 +501,11 @@ with st.sidebar:
     if st.session_state.sync_msg:
         _k, _t = st.session_state.sync_msg
         (st.caption if _k == "ok" else st.error)(_t)
-    st.subheader("Settings")
-    if mkt == "india":
-        index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
-                                  help="Official NSE index lists, downloaded live")
-    else:
-        index_name = mkt
-        st.caption(f"Market: **{M['label']}**" + (" · prices shown in ₹ (converted from US$)" if M["usd"] else ""))
-    demo = st.toggle("Demo mode (offline sample data)", value=os.environ.get("DEMO") == "1")
-    st.subheader("Score weights")
-    wt = st.slider("Technical", 0.0, 1.0, 0.5, 0.05)
-    wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05, disabled=not M["fund"],
-                   help=None if M["fund"] else "ETFs and coins have no company fundamentals, so this is not used here.")
-    wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
-    st.subheader("Risk settings")
+    st.subheader("Your money")
     conn = st.session_state.conns.get(GRP)
     names = list(X.BROKERS[GRP])
-    with st.expander(f"Connect your {X.GROUP_LABEL[GRP]}" + (f" · {conn['broker']} connected" if conn else ""), expanded=not conn):
+    with st.expander(f"Connect your {X.GROUP_LABEL[GRP]}" + (f" · {conn['broker']} connected" if conn else ""), expanded=False,
+                     icon=":material/account_balance:"):
         st.caption(" / ".join(names) + (" - used for Indian stocks and ETFs" if GRP == "in" else
                                         " - used for crypto and memecoins" if GRP == "cx" else " - used for foreign stocks"))
         broker = st.selectbox("Broker", names, key=f"broker_name_{GRP}")
@@ -558,24 +550,35 @@ with st.sidebar:
                                    "Below ₹50,000 one stock may use your whole capital.")
     if conn and use_bal and conn["amt"] < 500:
         st.caption(f"Your balance ₹{E.px(conn['amt'])} is below the ₹500 minimum, so ₹500 is used.")
-    risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
-    max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
-    risk_cap = st.slider("Max total risk (% of capital)", 2, 20, 6,
-                         help="Buy buttons won't let the loss-if-every-stop-is-hit go above this share of your capital.") / 100
-    sector_cap = st.slider("Max in one sector (% of capital)", 10, 100, 40,
-                           help="Buy buttons won't put more than this share of your capital into one sector "
-                                "(stocks only).") / 100
-    target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
-    auto = st.toggle("Auto-refresh every 5 min while market is open", value=True,
-                     help={"india": "Mon-Fri, 9:15 AM - 3:30 PM IST.", "etf": "Mon-Fri, 9:15 AM - 3:30 PM IST.",
-                           "foreign": "Mon-Fri, 9:30 AM - 4 PM New York time (about 8 PM - 2:30 AM IST)."}.get(
-                         mkt, "Crypto trades 24/7, so it refreshes all the time.") + " Exchange holidays are not detected.")
     if st.button("Refresh all data", icon=":material/refresh:", width="stretch"):
         st.cache_data.clear()
         st.rerun()
+    with st.expander("Risk rules", icon=":material/shield:"):
+        risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
+        max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
+        risk_cap = st.slider("Max total risk (% of capital)", 2, 20, 6,
+                             help="Buy buttons won't let the loss-if-every-stop-is-hit go above this share of your capital.") / 100
+        sector_cap = st.slider("Max in one sector (% of capital)", 10, 100, 40,
+                               help="Buy buttons won't put more than this share of your capital into one sector "
+                                    "(stocks only).") / 100
+        target_gain = st.slider("Profit-booking target (%)", 5, 60, 20) / 100
+    with st.expander("Stock list and scoring", icon=":material/tune:"):
+        if mkt == "india":
+            index_name = st.selectbox("Stock universe", list(E.INDEX_CSV), index=2,
+                                      help="Official NSE index lists, downloaded live")
+        else:
+            index_name = mkt
+            st.caption(f"Market: **{M['label']}**" + (" · prices shown in ₹ (converted from US$)" if M["usd"] else ""))
+        demo = st.toggle("Demo mode (offline sample data)", value=os.environ.get("DEMO") == "1")
+        st.caption("Score weights")
+        wt = st.slider("Technical", 0.0, 1.0, 0.5, 0.05)
+        wf = st.slider("Fundamental", 0.0, 1.0, 0.3, 0.05, disabled=not M["fund"],
+                       help=None if M["fund"] else "ETFs and coins have no company fundamentals, so this is not used here.")
+        wn = st.slider("News", 0.0, 1.0, 0.2, 0.05)
 
     _tl = st.session_state.get("tg_link")
-    with st.expander("Phone alerts (Telegram)" + (" · on" if _tl and _tl.get("chat_id") else "")):
+    with st.expander("Phone alerts (Telegram)" + (" · on" if _tl and _tl.get("chat_id") else ""),
+                     icon=":material/notifications:"):
         st.caption("Messages when a stock **turns bullish**, when one of your holdings hits its **stop-loss / target / "
                    "exit signal**, and a **daily summary** at 4:10 PM - even with this page closed. Checked every "
                    "30 min in market hours (crypto every 2 h); exchange holidays are skipped.")
@@ -584,7 +587,7 @@ with st.sidebar:
         elif _tl and _tl.get("chat_id"):
             st.success("Alerts go to your Telegram")
             st.multiselect("New-signal alerts for", list(E.MARKETS), default=_tl.get("markets") or ["india"],
-                           format_func=lambda m: E.MARKETS[m]["label"], key="tg_markets", on_change=save_tg_markets,
+                           format_func=lambda m: plain(E.MARKETS[m]["label"]), key="tg_markets", on_change=save_tg_markets,
                            help="Holdings and watchlist alerts come for every market you hold or watch anyway.")
             b1, b2 = st.columns(2)
             b1.button("Send test", on_click=tg_test, width="stretch")
@@ -600,8 +603,16 @@ with st.sidebar:
         if st.session_state.get("tg_msg"):
             _k, _t = st.session_state.tg_msg
             (st.success if _k == "ok" else st.warning)(_t)
-    st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
-               + ", ".join(E.FEEDS_BY_MARKET[M["news"]]) + ", Google News.")
+    with st.expander("Display and data", icon=":material/settings:"):
+        compact = st.toggle("Phone layout (fewer tabs)", value=IS_PHONE, key="compact_layout",
+                            help="Signals, Analysis and Portfolio up front; News, Track record, Backtest and "
+                                 "How it works move under More. Switched on automatically on phones.")
+        auto = st.toggle("Auto-refresh every 5 min while market is open", value=True,
+                         help={"india": "Mon-Fri, 9:15 AM - 3:30 PM IST.", "etf": "Mon-Fri, 9:15 AM - 3:30 PM IST.",
+                               "foreign": "Mon-Fri, 9:30 AM - 4 PM New York time (about 8 PM - 2:30 AM IST)."}.get(
+                             mkt, "Crypto trades 24/7, so it refreshes all the time.") + " Exchange holidays are skipped.")
+        st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
+                   + ", ".join(E.FEEDS_BY_MARKET[M["news"]]) + ", Google News.")
 
 
 # ---------------------------------------------------------------- data (cached)
@@ -1022,7 +1033,7 @@ def buy_button(r, where):
     q, tp, why = buy_plan(r, cash_left()[0])
     if q <= 0:
         st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
-                  help="Change the limits under Risk settings in the sidebar." if "limit" in why else
+                  help="Change the limits under Risk rules in the sidebar." if "limit" in why else
                   (f"Your trading capital is ₹{capital:,.0f}. With ₹{capital_needed(r):,.0f} the sizing rules (cash after "
                    f"your holdings, {risk_pct:g}% risk per trade, the per-stock cap and your risk limits) would allow "
                    f"buying {'0.0001' if FRAC else '1'}. Change it under Trading capital in the sidebar."
@@ -1037,8 +1048,18 @@ def buy_button(r, where):
         st.rerun()
 
 
-tab1, tab2, tab3, tab4, tab7, tab6, tab5 = st.tabs(["Signals", "Stock analysis", "News", "My portfolio",
-                                                   "Track record", "Backtest", "How it works"])
+MORE = ["News", "Track record", "Backtest", "How it works"]
+if compact:          # phone layout: the three everyday tabs, the rest under More
+    tab1, tab2, tab4, _more = st.tabs(["Signals", "Analysis", "Portfolio", "More"])
+    with _more:
+        _pick = st.segmented_control("Section", MORE, default="News", key="more_pick",
+                                     label_visibility="collapsed") or "News"
+        _shown = st.container()
+    _slot = {n: (_shown if n == _pick else st.container(key="hidden_" + n.replace(" ", "_"))) for n in MORE}
+    tab3, tab7, tab6, tab5 = (_slot[n] for n in MORE)
+else:
+    tab1, tab2, tab3, tab4, tab7, tab6, tab5 = st.tabs(["Signals", "Stock analysis", "News", "My portfolio",
+                                                       "Track record", "Backtest", "How it works"])
 
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
@@ -1685,7 +1706,7 @@ with tab4:
             break
     if blocked:
         st.caption("Skipped by your risk limits: " + ", ".join(blocked[:8]) + (" …" if len(blocked) > 8 else "")
-                   + ". Change them under Risk settings in the sidebar.")
+                   + ". Change them under Risk rules in the sidebar.")
     if not sugg:
         st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
     for r, q, tp in sugg:
@@ -1795,7 +1816,7 @@ with tab6:
     regime = b3.checkbox(f"Only buy when {BENCH_NAME} is above its 200-DMA", True)
     target = b4.checkbox("Take profit at 3× risk", True)
 
-    if st.button("▶️ Run backtest", type="primary"):
+    if st.button("Run backtest", type="primary"):
         if demo:
             bt_prices, bt_nifty = prices, nifty
         else:
