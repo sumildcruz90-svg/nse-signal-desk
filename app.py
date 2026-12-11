@@ -237,7 +237,7 @@ if _bc and time.time() - _bc["ts"] > 300:
 # ---------------------------------------------------------------- your account's saved data + watchlist state
 st.session_state.setdefault("watch", {})      # market -> [symbols]
 st.session_state.setdefault("searched", {})   # market -> [symbols looked up with search]
-st.session_state.setdefault("alerts_code", None)
+st.session_state.setdefault("alerts_code", None)        # older single-owner alerts (kept for compatibility)
 st.session_state.setdefault("sync_msg", None)
 
 
@@ -288,31 +288,69 @@ def persist():
         st.session_state.sync_msg = ("err", f"Save failed: {e}")
 
 
-def link_alerts():
-    code = (st.session_state.get("alerts_code_in") or "").strip()
-    bad = X.check_code(code)
-    if bad:
-        st.session_state.sync_msg = ("err", bad)
-        return
+TG_TOKEN = _secret("TELEGRAM_BOT_TOKEN")
+TG_BOT = _secret("TELEGRAM_BOT_USERNAME", X.BOT_USERNAME)
+if st.session_state.get("_tg_loaded") != AUTH["user_id"]:
     try:
-        old = X.cloud_load(code)
+        st.session_state.tg_link = X.get_alert_link(AUTH)
+        st.session_state._tg_loaded = AUTH["user_id"]
+    except X.SyncError:
+        st.session_state.tg_link = None
+
+
+def tg_start():
+    """Create this account's private link code (shown only to them)."""
+    try:
+        st.session_state.tg_link = X.save_alert_link(ensure_fresh(), link_code=X.new_link_code(), chat_id=None)
+        st.session_state.tg_msg = None
     except X.SyncError as e:
-        st.session_state.sync_msg = ("err", str(e))
-        return
-    empty = not any(len(b["hold"].dropna(how="all")) or b.get("closed") for b in st.session_state.get("books", {}).values()) \
-        and not len(st.session_state.get("hold", pd.DataFrame()).dropna(how="all"))
-    if old and empty:                # bring over a portfolio saved earlier with this code
-        apply_saved(old)
-    st.session_state.alerts_code = code
-    st.session_state.alerts_code_in = ""
-    persist()
-    st.session_state.sync_msg = ("ok", "Telegram alerts linked - they now follow this account's holdings.")
+        st.session_state.tg_msg = ("err", str(e))
 
 
-def unlink_alerts():
-    st.session_state.alerts_code = None
-    persist()
-    st.session_state.sync_msg = ("ok", "Telegram alerts unlinked from this account.")
+def tg_check():
+    a = ensure_fresh()
+    try:
+        row = X.get_alert_link(a)                      # the alert robot may already have linked it
+        if not (row and row.get("chat_id")):
+            chat = X.tg_find_start(TG_TOKEN, row["link_code"]) if row else None
+            if not chat:
+                st.session_state.tg_msg = ("err", "Haven't seen your Start yet. Open the bot with the button above, tap "
+                                                  "Start in Telegram, then press this again.")
+                return
+            row = X.save_alert_link(a, link_code=row["link_code"], chat_id=chat,
+                                    linked_at=datetime.now(E.IST).isoformat())
+            X.telegram_send(TG_TOKEN, chat, "✅ Linked to your Signal Desk account. Alerts for your holdings, watchlist "
+                                            "and new signals will arrive here. Send /stop to turn them off.")
+        st.session_state.tg_link = row
+        st.session_state.tg_msg = ("ok", "Linked! Check Telegram for a confirmation message.")
+    except X.SyncError as e:
+        st.session_state.tg_msg = ("err", str(e))
+
+
+def save_tg_markets():
+    try:
+        tl = st.session_state.tg_link
+        st.session_state.tg_link = X.save_alert_link(ensure_fresh(), link_code=tl["link_code"],
+                                                     markets=st.session_state.tg_markets or [])
+    except X.SyncError as e:
+        st.session_state.tg_msg = ("err", str(e))
+
+
+def tg_test():
+    ok = X.telegram_send(TG_TOKEN, st.session_state.tg_link["chat_id"],
+                         "👋 Test message from Signal Desk - your alerts are set up.")
+    st.session_state.tg_msg = ("ok", "Test sent - check Telegram.") if ok else \
+        ("err", "Couldn't send. If you blocked the bot, unblock it or turn alerts off and on again.")
+
+
+def tg_unlink():
+    try:
+        tl = st.session_state.tg_link
+        st.session_state.tg_link = X.save_alert_link(ensure_fresh(), link_code=X.new_link_code(), chat_id=None,
+                                                     markets=tl.get("markets") or ["india"])
+        st.session_state.tg_msg = ("ok", "Telegram alerts are off for your account.")
+    except X.SyncError as e:
+        st.session_state.tg_msg = ("err", str(e))
 
 
 def watch_toggle(sym):
@@ -432,27 +470,32 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
 
-    with st.expander("📲 Phone alerts (Telegram)" + (" · linked ✅" if st.session_state.alerts_code else "")):
-        if st.session_state.alerts_code:
-            st.write("Alerts follow this account's holdings and watchlists, and record the live track record.")
-            st.button("Unlink alerts", on_click=unlink_alerts, width="stretch")
+    _tl = st.session_state.get("tg_link")
+    with st.expander("📲 Phone alerts (Telegram)" + (" · on ✅" if _tl and _tl.get("chat_id") else "")):
+        st.caption("Messages when a stock **turns bullish**, when one of your holdings hits its **stop-loss / target / "
+                   "exit signal**, and a **daily summary** at 4:10 PM - even with this page closed. Checked every "
+                   "30 min in market hours (crypto every 2 h); exchange holidays are skipped.")
+        if not TG_TOKEN:
+            st.info("Telegram alerts aren't switched on for this website yet (the owner needs to add the bot).")
+        elif _tl and _tl.get("chat_id"):
+            st.success("Alerts go to your Telegram ✅")
+            st.multiselect("New-signal alerts for", list(E.MARKETS), default=_tl.get("markets") or ["india"],
+                           format_func=lambda m: E.MARKETS[m]["label"], key="tg_markets", on_change=save_tg_markets,
+                           help="Holdings and watchlist alerts come for every market you hold or watch anyway.")
+            b1, b2 = st.columns(2)
+            b1.button("Send test", on_click=tg_test, width="stretch")
+            b2.button("Turn off", on_click=tg_unlink, width="stretch")
         else:
-            st.text_input("Alerts code", type="password", key="alerts_code_in",
-                          help="The same private phrase you saved as the SYNC_CODE secret on GitHub (10+ characters). "
-                               "The app keeps an encrypted copy of your portfolio under it for the alert robot.")
-            st.button("Link alerts", on_click=link_alerts, type="primary", width="stretch")
-        st.markdown(
-            "Get a Telegram message when a stock **turns bullish today** or one of your holdings hits its "
-            "**stop-loss / take-profit / exit signal** - even with this page closed - plus a daily summary at 4:10 PM. "
-            "It runs on GitHub every 30 min in market hours (crypto every 2 h) and skips exchange holidays.\n\n"
-            "1. In Telegram, chat with **@BotFather** → `/newbot` → copy the bot token.\n"
-            "2. Send your new bot any message, then open `api.telegram.org/bot<TOKEN>/getUpdates` "
-            "and copy the `chat` → `id` number.\n"
-            "3. GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**: add "
-            "`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. For holding alerts and the track record also add "
-            "`SYNC_CODE` (a private phrase), and enter the same phrase as the **Alerts code** above.\n"
-            "4. **Actions** tab → *Telegram alerts* → **Run workflow** to test.\n\n"
-            "Never paste the bot token into a chat or into a file in the repo - only into GitHub secrets.")
+            if not _tl:
+                st.button("Turn on Telegram alerts", on_click=tg_start, type="primary", width="stretch")
+            else:
+                st.link_button("1 · Open the bot in Telegram ↗", f"https://t.me/{TG_BOT}?start={_tl['link_code']}",
+                               width="stretch")
+                st.caption("Tap **Start** in Telegram, then come back here.")
+                st.button("2 · I've tapped Start", on_click=tg_check, type="primary", width="stretch")
+        if st.session_state.get("tg_msg"):
+            _k, _t = st.session_state.tg_msg
+            (st.success if _k == "ok" else st.warning)(_t)
     st.caption("Prices: Yahoo Finance (≈15 min delay for stocks), re-checked every 5 min during market hours. News: "
                + ", ".join(E.FEEDS_BY_MARKET[M["news"]]) + ", Google News.")
 
@@ -1502,9 +1545,8 @@ with tab4:
 
 # ---------------------------------------------------------------- tab 7: live track record
 @st.cache_data(ttl=300, show_spinner=False)
-def c_track(code):
-    d = X.cloud_load(code + "::track")
-    return (d or {}).get("track", []), (d or {}).get("updated")
+def c_track(_uid):
+    return X.get_track(AUTH)
 
 
 with tab7:
@@ -1512,12 +1554,9 @@ with tab7:
     st.caption("Unlike the backtest, this is recorded live: the Telegram alert robot saves every new BUY signal the moment "
                "it appears, then scores it on the following days - **target hit**, **stop-loss hit**, or closed at the "
                f"market price after {X.TRACK_DAYS} trading days. Nothing is replayed with hindsight.")
-    if not st.session_state.alerts_code:
-        st.info("The track record is kept by the Telegram alert robot. Set up alerts and enter your **Alerts code** in "
-                "the sidebar (📲 Phone alerts) to see it here.")
-    else:
+    if True:
         try:
-            track, upd = c_track(st.session_state.alerts_code)
+            track, upd = c_track(AUTH["user_id"])
         except X.SyncError as e:
             track, upd = [], None
             st.error(str(e))
