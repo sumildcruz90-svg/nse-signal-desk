@@ -567,9 +567,13 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
     with st.expander("Risk rules", icon=":material/shield:"):
-        risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25)
+        if "_risk_set" in st.session_state:      # a Buy button raised the risk settings for a trade
+            st.session_state.risk_pct_in, st.session_state.risk_cap_in = st.session_state.pop("_risk_set")
+        st.session_state.setdefault("risk_pct_in", 1.0)
+        st.session_state.setdefault("risk_cap_in", 6)
+        risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, step=0.25, key="risk_pct_in")
         max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
-        risk_cap = st.slider("Max total risk (% of capital)", 2, 20, 6,
+        risk_cap = st.slider("Max total risk (% of capital)", 2, 20, key="risk_cap_in",
                              help="Buy buttons won't let the loss-if-every-stop-is-hit go above this share of your capital.") / 100
         sector_cap = st.slider("Max in one sector (% of capital)", 10, 100, 40,
                                help="Buy buttons won't put more than this share of your capital into one sector "
@@ -1154,8 +1158,9 @@ def qty_text(r):
     if c is None:
         return "Stop-loss is above the price - no buy"
     if (r.price - r.stop) * 100 / risk_pct >= r.price:          # the stop distance, not the price, sets the bar
+        rp = raise_pct(r)
         return (f"1 share risks ₹{r.price - r.stop:,.0f} to its stop · at {risk_pct:g}% risk per trade that needs "
-                f"₹{c:,.0f} capital (you have ₹{capital:,.0f})")
+                f"₹{c:,.0f} capital (you have ₹{capital:,.0f})" + (f" - or {rp:g}% risk per trade" if rp else ""))
     return f"1 share costs ₹{E.px(r.price)} · needs ₹{c:,.0f} capital (you have ₹{capital:,.0f})"
 
 
@@ -1312,21 +1317,42 @@ def need_text(r):
     return f"Needs ₹{c:,.0f} capital" if c else "Can't afford with your capital"
 
 
-def risk_needed(r, cash):
-    """Smallest whole-number 'Max total risk' % (the sidebar slider, up to 20%) at which this trade could be bought,
-    when the total-risk limit is the only thing in the way. None if something else blocks it too, or it needs > 20%."""
+def raise_pct(r):
+    """Risk per trade (0.25% steps) at which 1 share / 0.0001 coin fits, if the 3% slider maximum allows it."""
+    per = r.price - r.stop
+    if per <= 0 or capital <= 0 or capital * CAP_FRAC < r.price * (0.0001 if FRAC else 1):
+        return None
+    p = math.ceil(per * (0.0001 if FRAC else 1) / capital * 100 / 0.25 - 1e-9) * 0.25
+    return p if p <= 3.0 else None
+
+
+def risk_fix(r, cash):
+    """When only the risk settings stop a buy: the smallest Risk per trade (0.25% steps, up to 3%) and Max total
+    risk (whole %, up to 20%) that allow it, and the quantity you'd get then. None if cash, the per-stock cap or
+    the sector cap also block it, or the sliders can't go high enough."""
     px, per = r.price, r.price - r.stop
     if per <= 0 or capital <= 0:
         return None
+    unit = 0.0001 if FRAC else 1
     open_risk, sec = exposure()
-    if open_risk <= 0:
-        return None
     room_sec = (capital * sector_cap - sec.get(r.sector, 0.0)) if (M["kind"] == "stock" and r.sector != "Unknown") else float("inf")
-    q = qround(max(0.0, min(risk_amt / per, capital * CAP_FRAC / px, cash / px, room_sec / px)))
-    if q <= 0 or capital * risk_cap - open_risk >= per * (0.0001 if FRAC else 1):
+    if qround(max(0.0, min(capital * CAP_FRAC / px, cash / px, room_sec / px))) <= 0:
         return None
-    pct = math.ceil((open_risk + per * (0.0001 if FRAC else 1)) / capital * 100 - 1e-9)
-    return pct if pct <= 20 else None
+    cur_p, cur_t = float(risk_pct), round(risk_cap * 100)
+    p = max(cur_p, math.ceil(per * unit / capital * 100 / 0.25 - 1e-9) * 0.25)
+    t = max(cur_t, math.ceil((open_risk + per * unit) / capital * 100 - 1e-9))
+    if p > 3.0 or t > 20:
+        return None
+    q = qround(max(0.0, min(capital * p / 100 / per + 1e-9, capital * CAP_FRAC / px, cash / px, room_sec / px,
+                            (capital * t / 100 - open_risk) / per + 1e-9)))
+    if q <= 0 or (p == cur_p and t == cur_t):
+        return None
+    return {"pct": p, "cap": t, "q": q, "per_up": p > cur_p, "cap_up": t > cur_t}
+
+
+def fix_label(f):
+    return " + ".join(([f"{f['pct']:g}% risk per trade"] if f["per_up"] else [])
+                      + ([f"{f['cap']}% total risk"] if f["cap_up"] else []))
 
 
 def buy_plan(r, cash):
@@ -1344,9 +1370,9 @@ def buy_plan(r, cash):
     why = None
     if q <= 0:
         # A limit is only "reached" when your current holdings use it up; otherwise the fix is more capital.
-        need = risk_needed(r, cash)
-        # Total-risk limit in the way: say what limit would fit; if no slider value would, say the capital needed.
-        why = (f"Needs {need}% total-risk limit" if need else
+        fix = risk_fix(r, cash)
+        # Only the risk settings in the way: say which setting it needs; if no slider value would do, the capital.
+        why = (f"Needs {fix_label(fix)}" if fix else
                f"{r.sector} sector limit reached" if sec.get(r.sector, 0.0) > 0 and limits["sector"] < 1
                and limits["sector"] <= min(limits.values()) + 1e-9 else
                need_text(r))
@@ -1370,13 +1396,24 @@ def buy_button(r, where):
         st.button("In your portfolio", icon=":material/check:", key=f"{where}_held_{r.symbol}", disabled=True, width="stretch")
         return
     q, tp, why = buy_plan(r, cash_left()[0])
+    fix = risk_fix(r, cash_left()[0]) if q <= 0 else None
+    if fix:
+        per = r.price - r.stop
+        if st.button(f"Buy {fq(fix['q'])} · needs {fix_label(fix)}", key=f"{where}_fix_{r.symbol}_{st.session_state.hold_ver}",
+                     width="stretch",
+                     help=f"{'1 share' if not FRAC else '0.0001 coin'} risks ₹{per * (0.0001 if FRAC else 1):,.2f} to its stop. "
+                          f"Your settings now are {risk_pct:g}% risk per trade and {risk_cap:.0%} total risk. Tapping sets "
+                          f"Risk per trade to {fix['pct']:g}% and Max total risk to {fix['cap']}% under Risk rules (for "
+                          f"every trade until you change them or reload), and adds {fq(fix['q'])} to My portfolio with "
+                          f"stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. It does not place an order at your broker."):
+            st.session_state._risk_set = (fix["pct"], fix["cap"])
+            buy_now(r, fix["q"], tp)
+            st.toast(f"Risk rules changed: {fix['pct']:g}% risk per trade, {fix['cap']}% max total risk.")
+            st.rerun()
+        return
     if q <= 0:
         st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
-                  help=f"Your open trades already risk ₹{exposure()[0]:,.0f} ({exposure()[0] / capital:.1%} of your "
-                        f"₹{capital:,.0f} capital), so this trade won't fit under your {risk_cap:.0%} limit. Raise "
-                        f"Max total risk to {why.split('%')[0].split()[-1]}% under Risk rules in the sidebar, or add capital."
-                        if why.endswith("total-risk limit") else
-                        "Change the limits under Risk rules in the sidebar." if "limit" in why else
+                  help="Change the limits under Risk rules in the sidebar." if "limit" in why else
                   (f"Your trading capital is ₹{capital:,.0f}. With ₹{capital_needed(r):,.0f} the sizing rules (cash after "
                    f"your holdings, {risk_pct:g}% risk per trade, the per-stock cap and your risk limits) would allow "
                    f"buying {'0.0001' if FRAC else '1'}. Change it under Trading capital in the sidebar."
@@ -1407,7 +1444,7 @@ else:
 # ---------------------------------------------------------------- tab 1: signals
 with tab1:
     afford_only = st.checkbox(f"Only show stocks I can afford with ₹{capital:,.0f}", value=capital < 50_000)
-    ok = lambda r: not afford_only or qty_for(r) >= 1
+    ok = lambda r: not afford_only or qty_for(r) >= 1 or raise_pct(r) is not None
     day = asof.strftime('%d %b') if asof else "today"
     fresh_buys = [r for r in results if r.signal in ("STRONG BUY", "BUY") and r.fresh and ok(r)]
     fresh_exits = [r for r in results if r.signal == "SELL / EXIT" and r.fresh]
@@ -1558,7 +1595,8 @@ def order_ticket(r):
     if q <= 0:
         st.warning(f"No buy right now: {why}" + (f" - you have ₹{capital:,.0f}. Raise Trading capital in the sidebar "
                    "to see the order." if why.startswith("Needs ₹") else
-                   " - raise Max total risk under Risk rules in the sidebar." if why.endswith("total-risk limit") else "."))
+                   " - raise it under Risk rules in the sidebar, or tap the Buy button on its signal card, which sets "
+                   "it for you." if " risk" in why else "."))
         return
     _s = sim_for(r)
     if _s:
@@ -2051,7 +2089,7 @@ with tab4:
                     key=lambda r: (not r.fresh, -r.score)):
         q, tp, why = buy_plan(r, cash)
         if q <= 0:
-            if why and "limit" in why:
+            if why and ("limit" in why or " risk" in why):
                 blocked.append(f"{r.symbol} ({why.replace(' reached', '')})")
             continue
         sugg.append((r, q, tp))
