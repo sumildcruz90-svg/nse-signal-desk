@@ -1312,6 +1312,23 @@ def need_text(r):
     return f"Needs ₹{c:,.0f} capital" if c else "Can't afford with your capital"
 
 
+def risk_needed(r, cash):
+    """Smallest whole-number 'Max total risk' % (the sidebar slider, up to 20%) at which this trade could be bought,
+    when the total-risk limit is the only thing in the way. None if something else blocks it too, or it needs > 20%."""
+    px, per = r.price, r.price - r.stop
+    if per <= 0 or capital <= 0:
+        return None
+    open_risk, sec = exposure()
+    if open_risk <= 0:
+        return None
+    room_sec = (capital * sector_cap - sec.get(r.sector, 0.0)) if (M["kind"] == "stock" and r.sector != "Unknown") else float("inf")
+    q = qround(max(0.0, min(risk_amt / per, capital * CAP_FRAC / px, cash / px, room_sec / px)))
+    if q <= 0 or capital * risk_cap - open_risk >= per * (0.0001 if FRAC else 1):
+        return None
+    pct = math.ceil((open_risk + per * (0.0001 if FRAC else 1)) / capital * 100 - 1e-9)
+    return pct if pct <= 20 else None
+
+
 def buy_plan(r, cash):
     """(quantity, take-profit, why-not) for buying now at the latest price. Respects your per-trade risk,
     cash, the 20% per-stock cap, and the total-risk and sector caps in the sidebar."""
@@ -1327,8 +1344,9 @@ def buy_plan(r, cash):
     why = None
     if q <= 0:
         # A limit is only "reached" when your current holdings use it up; otherwise the fix is more capital.
-        why = ("Total-risk limit reached" if open_risk > 0 and limits["risk"] < 1
-               and limits["risk"] <= min(limits.values()) + 1e-9 else
+        need = risk_needed(r, cash)
+        # Total-risk limit in the way: say what limit would fit; if no slider value would, say the capital needed.
+        why = (f"Needs {need}% total-risk limit" if need else
                f"{r.sector} sector limit reached" if sec.get(r.sector, 0.0) > 0 and limits["sector"] < 1
                and limits["sector"] <= min(limits.values()) + 1e-9 else
                need_text(r))
@@ -1354,11 +1372,15 @@ def buy_button(r, where):
     q, tp, why = buy_plan(r, cash_left()[0])
     if q <= 0:
         st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
-                  help="Change the limits under Risk rules in the sidebar." if "limit" in why else
+                  help=f"Your open trades already risk ₹{exposure()[0]:,.0f} ({exposure()[0] / capital:.1%} of your "
+                        f"₹{capital:,.0f} capital), so this trade won't fit under your {risk_cap:.0%} limit. Raise "
+                        f"Max total risk to {why.split('%')[0].split()[-1]}% under Risk rules in the sidebar, or add capital."
+                        if why.endswith("total-risk limit") else
+                        "Change the limits under Risk rules in the sidebar." if "limit" in why else
                   (f"Your trading capital is ₹{capital:,.0f}. With ₹{capital_needed(r):,.0f} the sizing rules (cash after "
                    f"your holdings, {risk_pct:g}% risk per trade, the per-stock cap and your risk limits) would allow "
                    f"buying {'0.0001' if FRAC else '1'}. Change it under Trading capital in the sidebar."
-                   if why.startswith("Needs") else None))
+                   if why.startswith("Needs ₹") else None))
         return
     if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
                  type="primary", width="stretch",
@@ -1535,7 +1557,8 @@ def order_ticket(r):
         return
     if q <= 0:
         st.warning(f"No buy right now: {why}" + (f" - you have ₹{capital:,.0f}. Raise Trading capital in the sidebar "
-                   "to see the order." if why.startswith("Needs") else "."))
+                   "to see the order." if why.startswith("Needs ₹") else
+                   " - raise Max total risk under Risk rules in the sidebar." if why.endswith("total-risk limit") else "."))
         return
     _s = sim_for(r)
     if _s:
