@@ -829,14 +829,30 @@ def sim_for(r):
         return None
 
 
+def plain_verdict(s):
+    """(short label, dot class, one-sentence meaning) in everyday words."""
+    if s["p_target"] + s["p_stop"] == 0:
+        return "Too slow to tell", "amb", "In almost every practice run the price never reached the target or the stop."
+    if s["favourable"]:
+        return "Odds look good", "pos", "In practice runs this trade made money more often than it needed to."
+    if "stop" in s["verdict"] and "break-even" not in s["verdict"] and "coin" not in s["verdict"]:
+        return "Odds look poor", "neg", "In practice runs the stop-loss was hit too often for the target to make up for it."
+    return "About even", "amb", "In practice runs the wins and losses roughly cancelled out."
+
+
+def per100(p):
+    return f"{round(p * 100):.0f}"
+
+
 def sim_line(r):
     s = sim_for(r)
     if not s:
         return ""
-    cls = "pos" if s["favourable"] else ("neg" if "stop" in s["verdict"] else "amb")
-    return (f"<div class='c-sim'><span class='dot {cls}'></span>{s['verdict']}"
-            f"<span class='c-sim-n'>{s['runs']:,} runs · target {s['p_target']:.0%} · stop {s['p_stop']:.0%} · "
-            f"open {s['p_open']:.0%}</span></div>")
+    lab, cls, _ = plain_verdict(s)
+    return (f"<div class='c-sim'><span class='dot {cls}'></span>{lab} <span class='muted'>· "
+            f"{s['runs']:,} practice runs</span>"
+            f"<span class='c-sim-n'>Out of 100: {per100(s['p_target'])} hit the target, {per100(s['p_stop'])} hit the "
+            f"stop, {per100(s['p_open'])} still waiting after {s['days']} days</span></div>")
 
 
 @st.dialog("Trade simulation", width="large")
@@ -846,21 +862,64 @@ def sim_dialog(sym):
     if not s:
         st.info("Not enough price history to simulate this trade.")
         return
-    st.markdown(f"### {sym} · {s['runs']:,} simulated trades")
-    st.caption(f"Buy at ₹{E.px(s['entry'])}, stop ₹{E.px(s['stop'])}, target ₹{E.px(s['target'])} "
-               f"({s['target_r']:.1f}× the risk), held up to {s['days']} trading days. Each run rebuilds the next "
-               f"{s['days']} days from randomly drawn real days of {sym}'s last {s['history_days']} trading days. "
-               f"Seed {s['seed']}, so the same plan always gives the same numbers.")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Target first", f"{s['p_target']:.1%}")
-    m2.metric("Stop first", f"{s['p_stop']:.1%}")
-    m3.metric(f"Still open at day {s['days']}", f"{s['p_open']:.1%}")
-    m4.metric("Average result", f"{s['avg_r']:+.2f} R", help="R = the amount you risk (entry minus stop). "
-              "+1 R means you made what you risked; -1 R means the stop was hit.")
-    (st.success if s["favourable"] else st.warning if "stop" not in s["verdict"] else st.error)(
-        f"**{s['verdict']}.** At a {s['target_r']:.1f}R target the trade breaks even if the target comes first in "
-        f"{s['need']:.0%} of the runs that hit a side; here it did in {s['got']:.0%}.")
-    # fan chart: every possible price path, with the middle 50 % and 90 % shaded
+    lab, cls, meaning = plain_verdict(s)
+    risk_ps = s["entry"] - s["stop"]                       # rupees lost per share if the stop is hit
+    gain_ps = s["target"] - s["entry"]                     # rupees made per share at the target
+    stake = risk_amt                                       # the "Risk per trade" amount from the sidebar
+    money = s["r"] * stake                                 # each run's profit/loss in rupees at that stake
+    avg_rs = float(money.mean())
+    st.markdown(f"### {sym}: what happened in {s['runs']:,} practice runs")
+    _nt, _ns = per100(s["p_target"]), per100(s["p_stop"])
+    _size = ("bigger than" if gain_ps > risk_ps * 1.1 else "smaller than" if gain_ps < risk_ps * 0.9 else "about the same as")
+    _end = {"pos": "so overall the wins came out ahead", "neg": "so overall the losses outweighed the wins",
+            "amb": "so overall the wins and losses roughly cancelled out"}[cls]
+    (st.success if cls == "pos" else st.error if cls == "neg" else st.warning)(
+        f"**{lab}.** {_nt} in 100 runs reached the target and {_ns} hit the stop-loss. Each win "
+        f"(+₹{E.px(gain_ps)} a share) is {_size} each loss (−₹{E.px(risk_ps)} a share), {_end}: about "
+        f"{'+' if avg_rs >= 0 else '−'}₹{abs(avg_rs):,.0f} per trade on average when risking ₹{stake:,.0f}."
+        if s["p_target"] + s["p_stop"] > 0 else f"**{lab}.** {meaning}")
+    st.markdown(
+        f"We replayed this exact trade {s['runs']:,} times, using {sym}'s real day-to-day price moves from the last "
+        f"{s['history_days']} trading days (about {max(1, round(s['history_days'] / 250))} "
+        f"year{'s' if round(s['history_days'] / 250) > 1 else ''}), "
+        f"shuffled into new orders. Each replay follows the next **{s['days']} trading days (about a month)**:\n\n"
+        f"- You buy at **₹{E.px(s['entry'])}**.\n"
+        f"- If the price rises to **₹{E.px(s['target'])}** (the target, **+₹{E.px(gain_ps)}** a share), you take the profit.\n"
+        f"- If it falls to **₹{E.px(s['stop'])}** (the stop-loss, **−₹{E.px(risk_ps)}** a share), you sell to limit the loss.\n"
+        f"- If neither happens in {s['days']} days, the trade is still waiting.")
+    # 100 trades at a glance
+    nt, ns = round(s["p_target"] * 100), round(s["p_stop"] * 100)
+    no = 100 - nt - ns
+    st.markdown("**Out of every 100 practice runs**")
+    fig0 = go.Figure()
+    for n_, c_, lab_ in ((nt, "#4cc38a", "reached the target"), (ns, "#e5484d", "hit the stop-loss"),
+                         (no, "#85858b", f"still waiting after {s['days']} days")):
+        if n_ > 0:
+            fig0.add_trace(go.Bar(x=[n_], y=[""], orientation="h", marker_color=c_, name=f"{n_} {lab_}",
+                                  text=[f"{n_}"], textposition="inside", insidetextanchor="middle",
+                                  hovertemplate=f"{n_} out of 100 {lab_}<extra></extra>"))
+    fig0.update_layout(barmode="stack", height=110, margin=dict(l=0, r=0, t=0, b=0), showlegend=True,
+                       legend=dict(orientation="h", y=-0.6, traceorder="normal"), xaxis=dict(visible=False, range=[0, 100]),
+                       yaxis=dict(visible=False), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig0, width="stretch", config={"displayModeBar": False})
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Reached the target", f"{nt} in 100")
+    m2.metric("Hit the stop-loss", f"{ns} in 100")
+    m3.metric("Average profit per trade", f"{'+' if avg_rs >= 0 else '−'}₹{abs(avg_rs):,.0f}",
+              help=f"If you took this trade many times, risking ₹{stake:,.0f} each time (your Risk per trade setting), "
+                   "this is what one trade made or lost on average across all the practice runs.")
+    with st.expander("Is that good? How to judge these numbers"):
+        st.markdown(
+            f"A win here makes **₹{E.px(gain_ps)}** a share and a loss costs **₹{E.px(risk_ps)}** a share, so one win "
+            f"pays for about **{s['target_r']:.1f}** losses. That means the trade breaks even if the target comes first "
+            f"in about **{per100(s['need'])} out of 100** trades that finish. In these practice runs it came first in "
+            f"**{per100(s['got'])} out of 100** that finished.\n\n"
+            "- More than that → the odds lean your way.\n- Fewer → the stop-loss gets hit too often.\n\n"
+            "Many runs \"still waiting\" means the target may be too far to reach in a month.")
+    # the simulation graph: every possible price path, with the middle 50 % and 90 % shaded
+    st.markdown("**Where the price went in the practice runs**")
+    st.caption("Each faint line is one practice run (200 are drawn). The gold line is the middle outcome; the darker "
+               "band holds half of all runs and the lighter band 9 in 10. Green dotted line = target, red = stop-loss.")
     d = list(range(0, s["days"] + 1))
     pct = np.column_stack([np.full(5, s["entry"]), s["fan"]])
     fig = go.Figure()
@@ -869,49 +928,67 @@ def sim_dialog(sym):
                                  hoverinfo="skip", showlegend=False))
     fig.add_trace(go.Scatter(x=d, y=pct[4], line=dict(width=0), hoverinfo="skip", showlegend=False))
     fig.add_trace(go.Scatter(x=d, y=pct[0], fill="tonexty", fillcolor="rgba(217,164,65,.12)", line=dict(width=0),
-                             name="90 % of runs"))
+                             name="9 in 10 runs"))
     fig.add_trace(go.Scatter(x=d, y=pct[3], line=dict(width=0), hoverinfo="skip", showlegend=False))
     fig.add_trace(go.Scatter(x=d, y=pct[1], fill="tonexty", fillcolor="rgba(217,164,65,.22)", line=dict(width=0),
-                             name="Middle 50 %"))
-    fig.add_trace(go.Scatter(x=d, y=pct[2], line=dict(color="#d9a441", width=2), name="Median"))
-    for y, c, n in ((s["target"], "#4cc38a", "Target"), (s["entry"], "#a1a1a6", "Entry"), (s["stop"], "#e5484d", "Stop")):
+                             name="Half of runs"))
+    fig.add_trace(go.Scatter(x=d, y=pct[2], line=dict(color="#d9a441", width=2), name="Middle outcome"))
+    for y, c, n in ((s["target"], "#4cc38a", "Target"), (s["entry"], "#a1a1a6", "You buy"), (s["stop"], "#e5484d", "Stop-loss")):
         fig.add_hline(y=y, line=dict(color=c, width=1, dash="dot"), annotation_text=f"{n} ₹{E.px(y)}",
                       annotation_position="top left", annotation_font_color=c)
-    fig.update_layout(height=360, margin=dict(l=10, r=10, t=30, b=10), title="Price paths (200 of the runs shown as lines)",
-                      xaxis_title="Trading days after buying", yaxis_title="Price (₹)", legend=dict(orientation="h", y=-0.25),
+    fig.update_layout(height=360, margin=dict(l=10, r=10, t=10, b=10),
+                      xaxis_title="Trading days after you buy", yaxis_title="Price (₹)", legend=dict(orientation="h", y=-0.25),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-    # every outcome: result in R, stacked by how the run ended
-    edges = np.linspace(max(-2.0, float(s["r"].min())), min(4.0, float(s["r"].max())) + 1e-9, 41)
+    # every outcome, in rupees, stacked by how the run ended
+    st.markdown(f"**How much each of the {s['runs']:,} runs made or lost**")
+    st.caption(f"Risking ₹{stake:,.0f} a trade. Bars on the right of 0 made money, bars on the left lost money; the taller "
+               "the bar, the more runs ended there. Red bars past the stop show losses made bigger by the price "
+               "opening below the stop-loss.")
+    lo_e, hi_e = max(-2.0, float(s["r"].min())), min(4.0, float(s["r"].max())) + 1e-9
+    edges = np.linspace(lo_e, hi_e, 41)
     fig2 = go.Figure()
-    for oc, c, n in (("stop", "#e5484d", "Stop first"), ("open", "#85858b", f"Still open at day {s['days']}"),
-                     ("target", "#4cc38a", "Target first")):
+    for oc, c, n in (("stop", "#e5484d", "Hit the stop-loss"), ("open", "#85858b", f"Still waiting at day {s['days']}"),
+                     ("target", "#4cc38a", "Reached the target")):
         v = np.clip(s["r"][s["outcome"] == oc], edges[0], edges[-1])
         cnt, _ = np.histogram(v, edges)
-        fig2.add_trace(go.Bar(x=(edges[:-1] + edges[1:]) / 2, y=cnt, width=np.diff(edges), marker_color=c, name=n))
-    fig2.update_layout(barmode="stack", height=280, margin=dict(l=10, r=10, t=30, b=10), bargap=0.05,
-                       title=f"All {s['runs']:,} outcomes", xaxis_title="Result (R)", yaxis_title="Runs",
-                       legend=dict(orientation="h", y=-0.3), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        fig2.add_trace(go.Bar(x=(edges[:-1] + edges[1:]) / 2 * stake, y=cnt, width=np.diff(edges) * stake,
+                              marker_color=c, name=n, hovertemplate="%{y} runs around ₹%{x:,.0f}<extra></extra>"))
+    fig2.add_vline(x=0, line=dict(color="#a1a1a6", width=1))
+    fig2.update_layout(barmode="stack", height=280, margin=dict(l=10, r=10, t=10, b=10), bargap=0.05,
+                       xaxis_title="Profit or loss per trade (₹)", yaxis_title="Number of runs", xaxis_tickprefix="₹",
+                       xaxis_tickformat=",.0f", legend=dict(orientation="h", y=-0.3, traceorder="normal"), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig2, width="stretch", config={"displayModeBar": False})
     lo, mid, hi = s["final_pct"]
-    st.caption(f"Price when each run ended: median ₹{E.px(mid)}, 90 % of runs between ₹{E.px(lo)} and ₹{E.px(hi)}.")
+    st.caption(f"Where the price was when each run ended: usually around ₹{E.px(mid)}; 9 runs in 10 ended between "
+               f"₹{E.px(lo)} and ₹{E.px(hi)}.")
     runs = pd.DataFrame({"Run": np.arange(1, s["runs"] + 1),
-                         "Outcome": pd.Series(s["outcome"]).map({"target": "Target first", "stop": "Stop first",
-                                                                 "open": f"Open at day {s['days']}"}),
-                         "Exit day": s["exit_day"], "Exit price (₹)": np.round(s["exit_px"], 2),
-                         "Result (R)": np.round(s["r"], 2)})
-    st.markdown(f"**All {s['runs']:,} runs**")
-    st.dataframe(runs, hide_index=True, height=300, width="stretch")
+                         "What happened": pd.Series(s["outcome"]).map({"target": "Reached the target",
+                                                                       "stop": "Hit the stop-loss",
+                                                                       "open": f"Still waiting at day {s['days']}"}),
+                         "Day it ended": s["exit_day"], "Price it ended at (₹)": np.round(s["exit_px"], 2),
+                         "Profit or loss (₹)": np.round(money, 0)})
+    st.markdown(f"**All {s['runs']:,} practice runs**")
+    st.dataframe(runs, hide_index=True, height=300, width="stretch",
+                 column_config={"Profit or loss (₹)": st.column_config.NumberColumn(format="₹%,.0f")})
     st.download_button("Download all runs (CSV)", runs.to_csv(index=False).encode(), f"{sym}_simulations.csv", "text/csv")
-    st.caption("Built from past prices, so these are odds, not a prediction: results, news and sudden market moves can "
-               "do things the past days never did. A gap through the stop exits at the open, which can lose more than "
-               "1 R. Simulation method from the open-source day-trader-skill (MIT), adapted to daily candles. "
-               "Educational tool, not investment advice.")
+    with st.expander("What do these words mean?"):
+        st.markdown(
+            "- **Practice run (simulation):** a made-up version of the next month, built from real days this stock "
+            "has already had, picked at random.\n"
+            "- **Target:** the price where you plan to sell for a profit.\n"
+            "- **Stop-loss:** the price where you sell to stop a loss growing.\n"
+            f"- **Risk per trade:** the most you planned to lose on one trade - ₹{stake:,.0f} with your settings.\n"
+            "- **Still waiting:** after a month the price was between the stop-loss and the target.")
+    st.caption("These are odds from past prices, not a promise: results, news and sudden market moves can do things "
+               "this stock's past days never did, and they shuffle away trends. Use them to check whether the stop and "
+               "target make sense, not to decide whether the stock will rise. Method from the open-source "
+               "day-trader-skill (MIT), adapted to daily prices. Educational tool, not investment advice.")
 
 
 def sim_menu(r, where):
     if sim_for(r) and st.button("", icon=":material/more_vert:", key=f"{where}_sim_{r.symbol}", type="tertiary",
-                                help="See all 10,000 simulated runs"):
+                                help="See the 10,000 practice runs, explained"):
         sim_dialog(r.symbol)
 
 
@@ -1349,7 +1426,7 @@ def order_ticket(r):
     _s = sim_for(r)
     if _s:
         st.markdown(sim_line(r), unsafe_allow_html=True)
-        if st.button(f"See all {_s['runs']:,} simulated runs", icon=":material/more_vert:", key=f"ticket_sim_{r.symbol}"):
+        if st.button(f"See all {_s['runs']:,} practice runs", icon=":material/more_vert:", key=f"ticket_sim_{r.symbol}"):
             sim_dialog(r.symbol)
     price, stop, target = tick(r.price), tick(r.stop), tick(tp)
     sym = r.symbol
@@ -1853,8 +1930,9 @@ with tab4:
                 f"Buy **{fq(q)}** @ **₹{E.px(r.price)}** = ₹{q * r.price:,.0f} · Stop-loss **₹{E.px(r.stop)}** "
                 f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{E.px(tp)}** "
                 f"(+₹{q * (tp - r.price):,.0f})"
-                + (f"<br><span class='small'>{sim_for(r)['verdict']} · {sim_for(r)['runs']:,} simulations: target first "
-                   f"{sim_for(r)['p_target']:.0%}, stop first {sim_for(r)['p_stop']:.0%}</span>" if sim_for(r) else "")
+                + (f"<br><span class='small'>{plain_verdict(sim_for(r))[0]} · out of 100 practice runs: "
+                   f"{per100(sim_for(r)['p_target'])} hit the target, {per100(sim_for(r)['p_stop'])} hit the stop</span>"
+                   if sim_for(r) else "")
                 + (f"<br><span class='c-warn'>Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else "")
                 + earn_html(r.symbol),
