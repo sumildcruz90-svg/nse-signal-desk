@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from urllib.parse import quote, urlencode
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -710,3 +711,76 @@ def tg_find_start(token: str, code: str) -> int | None:
         if cmd == code:
             return chat
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 11. Trade simulator - 10,000 replays of the next 20 trading days before a buy is suggested
+#     (the "Time Machine" method from github.com/Jakeschincariol/day-trader-skill, MIT, adapted from 5-minute
+#     bars to daily candles). Each replay starts at the entry and builds each following day from a randomly drawn
+#     real day of this stock's own history (open/high/low/close as ratios to the previous close). Day by day it
+#     checks the stop first, then the target; a day that touches both counts as the stop. A gap through either
+#     level exits at that day's open. Built from past prices: odds, not a prediction.
+# ---------------------------------------------------------------------------------------------------------------
+SIM_RUNS = 10_000
+SIM_DAYS = TRACK_DAYS
+SIM_MIN_HISTORY = 120
+
+
+def sim_ratios(df, lookback=500):
+    """(n, 4) array of open/high/low/close divided by the previous close, from the last `lookback` daily candles."""
+    d = df[["Open", "High", "Low", "Close"]].astype(float).dropna().tail(lookback + 1)
+    prev = d["Close"].shift(1)
+    r = d[["Open", "High", "Low", "Close"]].div(prev, axis=0).iloc[1:]
+    r = r[(r > 0).all(axis=1) & np.isfinite(r).all(axis=1)]
+    # a bad print should not become a replayed day: keep each day's own high >= open/close >= low
+    r = r[(r["High"] >= r[["Open", "Close"]].max(axis=1) - 1e-9) & (r["Low"] <= r[["Open", "Close"]].min(axis=1) + 1e-9)]
+    return r.to_numpy()
+
+
+def simulate_trade(ratios, entry, stop, target, runs=SIM_RUNS, days=SIM_DAYS, seed=19):
+    """Replays the trade `runs` times. Returns a dict with the odds, R per run and the paths for charts,
+    or None when there is too little history or the plan makes no sense (stop not below entry < target)."""
+    ratios = np.asarray(ratios, dtype=float)
+    if len(ratios) < SIM_MIN_HISTORY or not (stop < entry < target):
+        return None
+    rng = np.random.default_rng(seed)
+    pick = ratios[rng.integers(0, len(ratios), size=(runs, days))]          # (runs, days, 4)
+    close = entry * np.cumprod(pick[:, :, 3], axis=1)
+    prev = np.concatenate([np.full((runs, 1), entry), close[:, :-1]], axis=1)
+    o, h, l = prev * pick[:, :, 0], prev * pick[:, :, 1], prev * pick[:, :, 2]
+    gap_s, gap_t = o <= stop, o >= target
+    hit_s, hit_t = l <= stop, h >= target
+    any_ = gap_s | gap_t | hit_s | hit_t
+    done = any_.any(axis=1)
+    day = np.where(done, any_.argmax(axis=1), days - 1)
+    rows = np.arange(runs)
+    o_d, gs, gt, hs = o[rows, day], gap_s[rows, day], gap_t[rows, day], hit_s[rows, day]
+    exit_px = np.where(~done, close[rows, day],
+               np.where(gs, o_d, np.where(gt, o_d, np.where(hs, stop, target))))
+    outcome = np.where(~done, "open", np.where(gs | (~gt & hs), "stop", "target"))
+    risk = entry - stop
+    r_mult = (exit_px - entry) / risk
+    tgt_r = (target - entry) / risk
+    pt, ps = float((outcome == "target").mean()), float((outcome == "stop").mean())
+    po = 1.0 - pt - ps
+    green = float(((outcome == "target") | ((outcome == "open") & (exit_px > entry))).mean())
+    decided = pt + ps
+    need = 1.0 / (1.0 + tgt_r)                                   # break-even share of decided runs at this target R
+    got = pt / decided if decided else 0.0
+    gap = (got - need) * 100
+    side = "target" if gap > 0 else "stop"
+    if decided == 0:
+        verdict = "No replay reached the stop or the target in time"
+    elif abs(gap) < 5:
+        verdict = "Close to a coin flip" if abs(tgt_r - 1) < 0.05 else "Close to break-even"
+    elif abs(gap) < 15:
+        verdict = f"Leans toward the {side}"
+    else:
+        verdict = f"Strongly toward the {side}"
+    pct = np.percentile(close, [5, 25, 50, 75, 95], axis=0)
+    return {"runs": runs, "days": days, "seed": seed, "history_days": int(len(ratios)),
+            "entry": entry, "stop": stop, "target": target, "target_r": tgt_r,
+            "p_target": pt, "p_stop": ps, "p_open": po, "p_green": green, "avg_r": float(r_mult.mean()),
+            "need": need, "got": got, "verdict": verdict, "favourable": decided > 0 and gap >= 5,
+            "exit_px": exit_px, "exit_day": day + 1, "outcome": outcome, "r": r_mult,
+            "final_pct": np.percentile(exit_px, [5, 50, 95]), "fan": pct, "sample": close[:200]}
