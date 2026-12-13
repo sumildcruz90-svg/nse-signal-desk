@@ -70,6 +70,8 @@ button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .
 .ladder .tg{border-left-color:#4cc38a}.ladder .tg b{color:#4cc38a}
 .c-foot{font-size:12px;color:#85858b;margin:12px 0 4px}
 .c-warn{font-size:12px;color:#d9a441;margin-top:4px}
+.c-sim{font-size:13px;color:#ededed;margin-top:12px;line-height:1.5}
+.c-sim-n{display:block;font-size:12px;color:#85858b;margin-left:14px}
 [class*="st-key-hidden_"]{display:none}
 </style>""", unsafe_allow_html=True)
 
@@ -807,11 +809,120 @@ def since_text(r):
     return f"{word} since {r.since.strftime('%d %b')} ({r.sessions} sessions)"
 
 
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=500)
+def c_sim(sym, last_day, entry, stop, target, _df):
+    """10,000 replays of the next 20 trading days for one buy plan (cached per stock, day and plan)."""
+    if _df is None or len(_df) < X.SIM_MIN_HISTORY:
+        return None
+    return X.simulate_trade(X.sim_ratios(_df), entry, stop, target)
+
+
+def sim_for(r):
+    df = prices.get(r.symbol)
+    if df is None or r.signal not in ("STRONG BUY", "BUY"):
+        return None
+    try:
+        px_, st_ = float(r.price), float(r.stop)
+        tgt = float(r.target1) if r.target1 > px_ * 1.005 else px_ + 2 * (px_ - st_)   # the same take-profit Buy uses
+        return c_sim(r.symbol, str(df.index[-1])[:10], px_, st_, tgt, df)
+    except Exception:
+        return None
+
+
+def sim_line(r):
+    s = sim_for(r)
+    if not s:
+        return ""
+    cls = "pos" if s["favourable"] else ("neg" if "stop" in s["verdict"] else "amb")
+    return (f"<div class='c-sim'><span class='dot {cls}'></span>{s['verdict']}"
+            f"<span class='c-sim-n'>{s['runs']:,} runs · target {s['p_target']:.0%} · stop {s['p_stop']:.0%} · "
+            f"open {s['p_open']:.0%}</span></div>")
+
+
+@st.dialog("Trade simulation", width="large")
+def sim_dialog(sym):
+    r = next((x for x in results if x.symbol == sym), None)
+    s = sim_for(r) if r is not None else None
+    if not s:
+        st.info("Not enough price history to simulate this trade.")
+        return
+    st.markdown(f"### {sym} · {s['runs']:,} simulated trades")
+    st.caption(f"Buy at ₹{E.px(s['entry'])}, stop ₹{E.px(s['stop'])}, target ₹{E.px(s['target'])} "
+               f"({s['target_r']:.1f}× the risk), held up to {s['days']} trading days. Each run rebuilds the next "
+               f"{s['days']} days from randomly drawn real days of {sym}'s last {s['history_days']} trading days. "
+               f"Seed {s['seed']}, so the same plan always gives the same numbers.")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Target first", f"{s['p_target']:.1%}")
+    m2.metric("Stop first", f"{s['p_stop']:.1%}")
+    m3.metric(f"Still open at day {s['days']}", f"{s['p_open']:.1%}")
+    m4.metric("Average result", f"{s['avg_r']:+.2f} R", help="R = the amount you risk (entry minus stop). "
+              "+1 R means you made what you risked; -1 R means the stop was hit.")
+    (st.success if s["favourable"] else st.warning if "stop" not in s["verdict"] else st.error)(
+        f"**{s['verdict']}.** At a {s['target_r']:.1f}R target the trade breaks even if the target comes first in "
+        f"{s['need']:.0%} of the runs that hit a side; here it did in {s['got']:.0%}.")
+    # fan chart: every possible price path, with the middle 50 % and 90 % shaded
+    d = list(range(0, s["days"] + 1))
+    pct = np.column_stack([np.full(5, s["entry"]), s["fan"]])
+    fig = go.Figure()
+    for path in s["sample"]:
+        fig.add_trace(go.Scatter(x=d, y=np.r_[s["entry"], path], mode="lines", line=dict(width=1, color="rgba(237,237,237,.07)"),
+                                 hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=d, y=pct[4], line=dict(width=0), hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=d, y=pct[0], fill="tonexty", fillcolor="rgba(217,164,65,.12)", line=dict(width=0),
+                             name="90 % of runs"))
+    fig.add_trace(go.Scatter(x=d, y=pct[3], line=dict(width=0), hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=d, y=pct[1], fill="tonexty", fillcolor="rgba(217,164,65,.22)", line=dict(width=0),
+                             name="Middle 50 %"))
+    fig.add_trace(go.Scatter(x=d, y=pct[2], line=dict(color="#d9a441", width=2), name="Median"))
+    for y, c, n in ((s["target"], "#4cc38a", "Target"), (s["entry"], "#a1a1a6", "Entry"), (s["stop"], "#e5484d", "Stop")):
+        fig.add_hline(y=y, line=dict(color=c, width=1, dash="dot"), annotation_text=f"{n} ₹{E.px(y)}",
+                      annotation_position="top left", annotation_font_color=c)
+    fig.update_layout(height=360, margin=dict(l=10, r=10, t=30, b=10), title="Price paths (200 of the runs shown as lines)",
+                      xaxis_title="Trading days after buying", yaxis_title="Price (₹)", legend=dict(orientation="h", y=-0.25),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    # every outcome: result in R, stacked by how the run ended
+    edges = np.linspace(max(-2.0, float(s["r"].min())), min(4.0, float(s["r"].max())) + 1e-9, 41)
+    fig2 = go.Figure()
+    for oc, c, n in (("stop", "#e5484d", "Stop first"), ("open", "#85858b", f"Still open at day {s['days']}"),
+                     ("target", "#4cc38a", "Target first")):
+        v = np.clip(s["r"][s["outcome"] == oc], edges[0], edges[-1])
+        cnt, _ = np.histogram(v, edges)
+        fig2.add_trace(go.Bar(x=(edges[:-1] + edges[1:]) / 2, y=cnt, width=np.diff(edges), marker_color=c, name=n))
+    fig2.update_layout(barmode="stack", height=280, margin=dict(l=10, r=10, t=30, b=10), bargap=0.05,
+                       title=f"All {s['runs']:,} outcomes", xaxis_title="Result (R)", yaxis_title="Runs",
+                       legend=dict(orientation="h", y=-0.3), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig2, width="stretch", config={"displayModeBar": False})
+    lo, mid, hi = s["final_pct"]
+    st.caption(f"Price when each run ended: median ₹{E.px(mid)}, 90 % of runs between ₹{E.px(lo)} and ₹{E.px(hi)}.")
+    runs = pd.DataFrame({"Run": np.arange(1, s["runs"] + 1),
+                         "Outcome": pd.Series(s["outcome"]).map({"target": "Target first", "stop": "Stop first",
+                                                                 "open": f"Open at day {s['days']}"}),
+                         "Exit day": s["exit_day"], "Exit price (₹)": np.round(s["exit_px"], 2),
+                         "Result (R)": np.round(s["r"], 2)})
+    st.markdown(f"**All {s['runs']:,} runs**")
+    st.dataframe(runs, hide_index=True, height=300, width="stretch")
+    st.download_button("Download all runs (CSV)", runs.to_csv(index=False).encode(), f"{sym}_simulations.csv", "text/csv")
+    st.caption("Built from past prices, so these are odds, not a prediction: results, news and sudden market moves can "
+               "do things the past days never did. A gap through the stop exits at the open, which can lose more than "
+               "1 R. Simulation method from the open-source day-trader-skill (MIT), adapted to daily candles. "
+               "Educational tool, not investment advice.")
+
+
+def sim_menu(r, where):
+    if sim_for(r) and st.button("", icon=":material/more_vert:", key=f"{where}_sim_{r.symbol}", type="tertiary",
+                                help="See all 10,000 simulated runs"):
+        sim_dialog(r.symbol)
+
+
+def card_head(r):
+    return (f"<div class='c-top'><span class='c-sym'>{r.symbol}</span>{badge(r.signal)}</div>"
+            f"<div class='c-name'>{html.escape(str(r.name))}</div>")
+
+
 def card(r):
     ext = str(r.entry).startswith("Extended")
-    return f"""<div class='c-top'><span class='c-sym'>{r.symbol}</span>{badge(r.signal)}</div>
-<div class='c-name'>{html.escape(str(r.name))}</div>
-<div class='c-score'><span class='mono c-big'>{r.score:.0f}</span><span class='c-lab'>score</span>
+    return f"""<div class='c-score'><span class='mono c-big'>{r.score:.0f}</span><span class='c-lab'>score</span>
 <span class='mono c-parts' title='Technical · Fundamental · News'>T {r.tech:.0f} · F {r.fund:.0f} · N {r.news:.0f}</span></div>
 <div class='c-since{" new" if r.fresh else ""}'><span class='dot'></span>{since_text(r)}</div>
 <div class='ladder'>
@@ -820,13 +931,21 @@ def card(r):
 <div class='st'><span>Stop</span><b>₹{E.px(r.stop)}</b></div>
 <div class='tg'><span>Targets</span><b>₹{E.px(r.target1)} · {E.px(r.target2)}</b></div>
 </div>
-<div class='c-foot'>{qty_text(r)} · RSI {r.rsi:.0f}</div>{earn_html(r.symbol)}"""
+{sim_line(r)}<div class='c-foot'>{qty_text(r)} · RSI {r.rsi:.0f}</div>{earn_html(r.symbol)}"""
+
+
+def card_box(r, where):
+    """Header (symbol, signal, ⋮ simulation menu) and the card body."""
+    with st.container(horizontal=True, vertical_alignment="top", gap="small"):
+        st.markdown(card_head(r), unsafe_allow_html=True, width="stretch")
+        sim_menu(r, where)
+    st.markdown(card(r), unsafe_allow_html=True)
 
 
 def show_card(r, where):
     """A signal card with its Buy button inside the same box."""
     with st.container(border=True):
-        st.markdown(card(r), unsafe_allow_html=True)
+        card_box(r, where)
         if r.signal in ("STRONG BUY", "BUY"):
             buy_button(r, where)
 
@@ -1093,7 +1212,7 @@ with tab1:
                                     f"No price data right now{' - demo mode only has sample symbols' if demo else ''}</div>",
                                     unsafe_allow_html=True)
                     else:
-                        st.markdown(card(r), unsafe_allow_html=True)
+                        card_box(r, "watch")
                         if r.signal in ("STRONG BUY", "BUY"):
                             buy_button(r, "watch")
                     st.button("Remove from watchlist", key=f"unwatch_{s}", on_click=watch_toggle, args=(s,), width="stretch")
@@ -1227,6 +1346,11 @@ def order_ticket(r):
         st.warning(f"No buy right now: {why}" + (f" - you have ₹{capital:,.0f}. Raise Trading capital in the sidebar "
                    "to see the order." if why.startswith("Needs") else "."))
         return
+    _s = sim_for(r)
+    if _s:
+        st.markdown(sim_line(r), unsafe_allow_html=True)
+        if st.button(f"See all {_s['runs']:,} simulated runs", icon=":material/more_vert:", key=f"ticket_sim_{r.symbol}"):
+            sim_dialog(r.symbol)
     price, stop, target = tick(r.price), tick(r.stop), tick(tp)
     sym = r.symbol
     c = st.columns(4)
@@ -1729,6 +1853,8 @@ with tab4:
                 f"Buy **{fq(q)}** @ **₹{E.px(r.price)}** = ₹{q * r.price:,.0f} · Stop-loss **₹{E.px(r.stop)}** "
                 f"(risk ₹{q * (r.price - r.stop):,.0f}) · Take-profit **₹{E.px(tp)}** "
                 f"(+₹{q * (tp - r.price):,.0f})"
+                + (f"<br><span class='small'>{sim_for(r)['verdict']} · {sim_for(r)['runs']:,} simulations: target first "
+                   f"{sim_for(r)['p_target']:.0%}, stop first {sim_for(r)['p_stop']:.0%}</span>" if sim_for(r) else "")
                 + (f"<br><span class='c-warn'>Above the planned entry zone (₹{E.px(r.entry_low)}-{E.px(r.entry_high)}) - "
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else "")
                 + earn_html(r.symbol),
@@ -1958,6 +2084,10 @@ in fractions (down to 0.0001 of a coin); memecoins are very volatile - size smal
 - **Results-day warning** - stocks with quarterly results in the next 14 days are flagged on cards and in your portfolio.
 - **Risk overview** and **Tax report** - in *My portfolio*.
 - **Intraday charts** - 15-minute and 5-minute candles with VWAP in *Stock analysis*, for timing entries.
+- **10,000 simulations per buy** - before a buy is suggested, the plan (entry, stop, target) is replayed 10,000 times
+  over the next 20 trading days, each day drawn from a real day of that stock's own last two years. Each buy card shows
+  how often the target came first versus the stop; tap the ⋮ on the card to see every run, the price paths and the
+  outcome chart. Odds from past prices, not a prediction.
 - **Brokers** - Indian stocks & ETFs: Groww, Upstox, Angel One, Zerodha, Dhan · Foreign stocks: Alpaca ·
   Crypto & memecoins: CoinDCX, WazirX, Binance. All read-only (balance only).
 
