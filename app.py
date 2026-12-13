@@ -862,6 +862,21 @@ def sim_dialog(sym):
     if not s:
         st.info("Not enough price history to simulate this trade.")
         return
+    yrs = max(1, round(s["history_days"] / 250))
+    render_sim(s, sym, {
+        "replay": (f"We replayed this exact trade {s['runs']:,} times, using {sym}'s real day-to-day price moves from the "
+                   f"last {s['history_days']} trading days (about {yrs} year{'s' if yrs > 1 else ''}), shuffled into new "
+                   f"orders. Each replay follows the next **{s['days']} trading days (about a month)**:"),
+        "open": f"still waiting after {s['days']} days", "Open": f"Still waiting at day {s['days']}",
+        "open_end": f"If neither happens in {s['days']} days, the trade is still waiting.",
+        "open_note": "Many runs \"still waiting\" means the target may be too far to reach in a month.",
+        "x": list(range(0, s["days"] + 1)), "x_title": "Trading days after you buy",
+        "gloss_open": "- **Still waiting:** after a month the price was between the stop-loss and the target.",
+        "lines": "Each faint line is one practice run (200 are drawn)."})
+
+
+def render_sim(s, sym, tx):
+    """The plain-language results window shared by the swing (daily) and intraday (5-minute) simulations."""
     lab, cls, meaning = plain_verdict(s)
     risk_ps = s["entry"] - s["stop"]                       # rupees lost per share if the stop is hit
     gain_ps = s["target"] - s["entry"]                     # rupees made per share at the target
@@ -879,21 +894,18 @@ def sim_dialog(sym):
         f"{'+' if avg_rs >= 0 else '−'}₹{abs(avg_rs):,.0f} per trade on average when risking ₹{stake:,.0f}."
         if s["p_target"] + s["p_stop"] > 0 else f"**{lab}.** {meaning}")
     st.markdown(
-        f"We replayed this exact trade {s['runs']:,} times, using {sym}'s real day-to-day price moves from the last "
-        f"{s['history_days']} trading days (about {max(1, round(s['history_days'] / 250))} "
-        f"year{'s' if round(s['history_days'] / 250) > 1 else ''}), "
-        f"shuffled into new orders. Each replay follows the next **{s['days']} trading days (about a month)**:\n\n"
+        tx["replay"] + "\n\n"
         f"- You buy at **₹{E.px(s['entry'])}**.\n"
         f"- If the price rises to **₹{E.px(s['target'])}** (the target, **+₹{E.px(gain_ps)}** a share), you take the profit.\n"
         f"- If it falls to **₹{E.px(s['stop'])}** (the stop-loss, **−₹{E.px(risk_ps)}** a share), you sell to limit the loss.\n"
-        f"- If neither happens in {s['days']} days, the trade is still waiting.")
+        f"- {tx['open_end']}")
     # 100 trades at a glance
     nt, ns = round(s["p_target"] * 100), round(s["p_stop"] * 100)
     no = 100 - nt - ns
     st.markdown("**Out of every 100 practice runs**")
     fig0 = go.Figure()
     for n_, c_, lab_ in ((nt, "#4cc38a", "reached the target"), (ns, "#e5484d", "hit the stop-loss"),
-                         (no, "#85858b", f"still waiting after {s['days']} days")):
+                         (no, "#85858b", tx["open"])):
         if n_ > 0:
             fig0.add_trace(go.Bar(x=[n_], y=[""], orientation="h", marker_color=c_, name=f"{n_} {lab_}",
                                   text=[f"{n_}"], textposition="inside", insidetextanchor="middle",
@@ -915,12 +927,12 @@ def sim_dialog(sym):
             f"in about **{per100(s['need'])} out of 100** trades that finish. In these practice runs it came first in "
             f"**{per100(s['got'])} out of 100** that finished.\n\n"
             "- More than that → the odds lean your way.\n- Fewer → the stop-loss gets hit too often.\n\n"
-            "Many runs \"still waiting\" means the target may be too far to reach in a month.")
+            + tx["open_note"])
     # the simulation graph: every possible price path, with the middle 50 % and 90 % shaded
     st.markdown("**Where the price went in the practice runs**")
-    st.caption("Each faint line is one practice run (200 are drawn). The gold line is the middle outcome; the darker "
+    st.caption(tx["lines"] + " The gold line is the middle outcome; the darker "
                "band holds half of all runs and the lighter band 9 in 10. Green dotted line = target, red = stop-loss.")
-    d = list(range(0, s["days"] + 1))
+    d = tx["x"]
     pct = np.column_stack([np.full(5, s["entry"]), s["fan"]])
     fig = go.Figure()
     for path in s["sample"]:
@@ -937,7 +949,7 @@ def sim_dialog(sym):
         fig.add_hline(y=y, line=dict(color=c, width=1, dash="dot"), annotation_text=f"{n} ₹{E.px(y)}",
                       annotation_position="top left", annotation_font_color=c)
     fig.update_layout(height=360, margin=dict(l=10, r=10, t=10, b=10),
-                      xaxis_title="Trading days after you buy", yaxis_title="Price (₹)", legend=dict(orientation="h", y=-0.25),
+                      xaxis_title=tx["x_title"], yaxis_title="Price (₹)", legend=dict(orientation="h", y=-0.25),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
     # every outcome, in rupees, stacked by how the run ended
@@ -948,7 +960,7 @@ def sim_dialog(sym):
     lo_e, hi_e = max(-2.0, float(s["r"].min())), min(4.0, float(s["r"].max())) + 1e-9
     edges = np.linspace(lo_e, hi_e, 41)
     fig2 = go.Figure()
-    for oc, c, n in (("stop", "#e5484d", "Hit the stop-loss"), ("open", "#85858b", f"Still waiting at day {s['days']}"),
+    for oc, c, n in (("stop", "#e5484d", "Hit the stop-loss"), ("open", "#85858b", tx["Open"]),
                      ("target", "#4cc38a", "Reached the target")):
         v = np.clip(s["r"][s["outcome"] == oc], edges[0], edges[-1])
         cnt, _ = np.histogram(v, edges)
@@ -965,8 +977,10 @@ def sim_dialog(sym):
     runs = pd.DataFrame({"Run": np.arange(1, s["runs"] + 1),
                          "What happened": pd.Series(s["outcome"]).map({"target": "Reached the target",
                                                                        "stop": "Hit the stop-loss",
-                                                                       "open": f"Still waiting at day {s['days']}"}),
-                         "Day it ended": s["exit_day"], "Price it ended at (₹)": np.round(s["exit_px"], 2),
+                                                                       "open": tx["Open"]}),
+                         tx.get("end_col", "Day it ended"): (np.asarray(tx["ends"])[s["exit_day"] - 1] if tx.get("ends")
+                                                             else s["exit_day"]),
+                         "Price it ended at (₹)": np.round(s["exit_px"], 2),
                          "Profit or loss (₹)": np.round(money, 0)})
     st.markdown(f"**All {s['runs']:,} practice runs**")
     st.dataframe(runs, hide_index=True, height=300, width="stretch",
@@ -979,11 +993,111 @@ def sim_dialog(sym):
             "- **Target:** the price where you plan to sell for a profit.\n"
             "- **Stop-loss:** the price where you sell to stop a loss growing.\n"
             f"- **Risk per trade:** the most you planned to lose on one trade - ₹{stake:,.0f} with your settings.\n"
-            "- **Still waiting:** after a month the price was between the stop-loss and the target.")
+            + tx["gloss_open"])
     st.caption("These are odds from past prices, not a promise: results, news and sudden market moves can do things "
                "this stock's past days never did, and they shuffle away trends. Use them to check whether the stop and "
                "target make sense, not to decide whether the stock will rise. Method from the open-source "
-               "day-trader-skill (MIT), adapted to daily prices. Educational tool, not investment advice.")
+               f"day-trader-skill (MIT), {tx.get('method', 'adapted to daily prices')}. Educational tool, not investment advice.")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def c_intraday_hist(ticker, usd=False):
+    """About 60 days of 5-minute candles for the intraday simulator."""
+    d = X.fetch_intraday(ticker, "5m", period="60d")
+    if d is not None and usd:
+        fx_ = c_fx()
+        if not fx_:
+            return None
+        d = d.copy()
+        d[["Open", "High", "Low", "Close"]] = d[["Open", "High", "Low", "Close"]] * fx_
+    return d
+
+
+def _hm(t):
+    return f"{int(t[:2]) % 12 or 12}:{t[3:]} {'AM' if int(t[:2]) < 12 else 'PM'}"
+
+
+def _end5(t):
+    """'15:15' (a bar's start) -> '15:20' (when that 5-minute bar ends)."""
+    m = (int(t[:2]) * 60 + int(t[3:]) + 5) % (24 * 60)
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+@st.dialog("Intraday practice runs", width="large")
+def intraday_dialog(sym, ticker):
+    di = c_intraday_hist(ticker, M["usd"])
+    if di is None or len(di) < 200:
+        st.info("Yahoo Finance has no recent 5-minute candles for this symbol, so an intraday trade can't be simulated.")
+        return
+    pools, ndays = X.intraday_pools(di)
+    slots = sorted(pools)
+    if M["hours"] is not None:                         # stock market: one session, square-off before the close
+        tz, (h0, m0), (h1, m1) = M["hours"]
+        close_min = h1 * 60 + m1
+        sq_min = close_min - (10 if tz == "Asia/Kolkata" else 0)   # Indian brokers square off around 3:20 PM
+        session = [t for t in slots if h0 * 60 + m0 <= int(t[:2]) * 60 + int(t[3:]) < sq_min]
+        now = datetime.now(ZoneInfo(tz))
+        end_label = f"{sq_min // 60 % 12 or 12}:{sq_min % 60:02d} PM"
+    else:                                              # crypto never closes: the next 6 hours
+        session = slots
+        now = datetime.now(ZoneInfo("UTC"))
+        end_label = None
+    if not session:
+        st.info("Not enough 5-minute history for this symbol.")
+        return
+    nowm = now.hour * 60 + now.minute
+    later = [t for t in session if int(t[:2]) * 60 + int(t[3:]) >= nowm]
+    if M["hours"] is None:
+        start_opts = session
+        default = later[0] if later else session[0]
+    else:
+        start_opts = session[:-1] or session
+        default = later[0] if later and later[0] in start_opts else start_opts[0]
+    last = float(di["Close"].iloc[-1])
+    tr = pd.concat([di["High"] - di["Low"], (di["High"] - di["Close"].shift()).abs(),
+                    (di["Low"] - di["Close"].shift()).abs()], axis=1).max(axis=1)
+    atr5 = float(tr.tail(14 * 5).mean())                # average 5-minute range lately
+    st.caption(f"Pick when you'd buy and your levels. Suggested levels: stop-loss 3× the usual 5-minute move below the "
+               f"price, target twice as far above. Last 5-minute price ₹{E.px(last)} at "
+               f"{di.index[-1].strftime('%d %b %H:%M')} (stocks are ~15 min delayed).")
+    c0, c1, c2, c3 = st.columns(4)
+    clock = {"Asia/Kolkata": "IST", "America/New_York": "New York time"}.get(M["hours"][0] if M["hours"] else "", "UTC")
+    start = c0.selectbox(f"Buy at ({clock})", start_opts, index=start_opts.index(default), format_func=_hm,
+                         key=f"isim_start_{sym}")
+    entry = c1.number_input("Buy price (₹)", value=float(tick(last)), min_value=0.0, format="%.2f", key=f"isim_e_{sym}")
+    stop = c2.number_input("Stop-loss (₹)", value=float(tick(last - 3 * atr5)), min_value=0.0, format="%.2f",
+                           key=f"isim_s_{sym}")
+    target = c3.number_input("Target (₹)", value=float(tick(last + 6 * atr5)), min_value=0.0, format="%.2f",
+                             key=f"isim_t_{sym}")
+    if not (stop < entry < target):
+        st.warning("The stop-loss must be below the buy price and the target above it.")
+        return
+    if M["hours"] is None:
+        i0 = session.index(start)
+        times = [session[(i0 + k) % len(session)] for k in range(72)]      # 6 hours of 5-minute bars
+        end_label = _hm(_end5(times[-1])) + " UTC (6 hours later)"
+    else:
+        times = [t for t in session if t >= start]
+    s = X.simulate_intraday(pools, tuple(times), entry, stop, target, ndays)
+    if not s:
+        st.info(f"Only {ndays} days of 5-minute history - at least {X.SIM_MIN_DAYS_INTRADAY} are needed.")
+        return
+    ends = [_hm(_end5(t)) for t in times]
+    render_sim(s, sym, {
+        "replay": (f"We replayed this trade {s['runs']:,} times. Each replay rebuilds the rest of the day from {sym}'s "
+                   f"real 5-minute price moves over the last {ndays} trading days: for every 5 minutes from "
+                   f"**{_hm(start)} to {end_label}**, it picks how the price moved at that same time of day on a random "
+                   "past day:"),
+        "open": f"sold at {end_label}", "Open": f"Sold at {end_label}",
+        "open_end": (f"If neither happens by {end_label}, you sell at that price - intraday trades close the same day."
+                     if M["hours"] is not None else f"If neither happens by {end_label}, you sell at that price."),
+        "open_note": f"Many runs \"sold at {end_label}\" means the target is too far to reach in the time left today.",
+        "x": ["Buy"] + ends, "x_title": f"Time of day ({clock})",
+        "gloss_open": ("- **Sold at end of day:** intraday trades must close the same day; Indian brokers square them "
+                       "off around 3:20 PM." if M["hours"] is not None else
+                       "- **Sold after 6 hours:** the practice run stops and sells at the price then."),
+        "lines": "Each faint line is one practice run (200 are drawn), 5 minutes at a time.",
+        "end_col": "Time it ended", "ends": ends, "method": "on 5-minute bars as originally designed"})
 
 
 def sim_menu(r, where):
@@ -1523,6 +1637,10 @@ with tab2:
 
     tf = st.segmented_control("Chart", ["Daily", "15 min", "5 min"], default="Daily", key="chart_tf",
                               help="15 min = last month, 5 min = last 5 days. Intraday prices are ~15 min delayed for stocks.") or "Daily"
+    if st.button("Simulate an intraday trade", icon=":material/more_vert:", key=f"intra_sim_{pick}", disabled=demo,
+                 help="Intraday needs live data - switch off Demo mode." if demo else
+                 "10,000 practice runs of buying and selling today, built from the last 60 days of 5-minute moves"):
+        intraday_dialog(pick, pick + M["suffix"])
     if tf != "Daily":
         iv = {"15 min": "15m", "5 min": "5m"}[tf]
         di = None if demo else c_intraday(pick + M["suffix"], iv, M["usd"])
