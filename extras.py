@@ -338,10 +338,11 @@ def earnings_note(d, today=None) -> str | None:
 # ---------------------------------------------------------------------------
 # 4. INTRADAY PRICES
 # ---------------------------------------------------------------------------
-def fetch_intraday(ticker: str, interval: str = "5m") -> pd.DataFrame | None:
-    """5-minute (last 5 days) or 15-minute (last month) candles in the exchange's local time."""
+def fetch_intraday(ticker: str, interval: str = "5m", period: str | None = None) -> pd.DataFrame | None:
+    """5-minute (last 5 days) or 15-minute (last month) candles in the exchange's local time.
+    `period` overrides the length (Yahoo keeps 5-minute candles for about 60 days)."""
     import yfinance as yf
-    period = {"5m": "5d", "15m": "1mo"}.get(interval, "5d")
+    period = period or {"5m": "5d", "15m": "1mo"}.get(interval, "5d")
     try:
         df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
     except Exception:
@@ -745,6 +746,12 @@ def simulate_trade(ratios, entry, stop, target, runs=SIM_RUNS, days=SIM_DAYS, se
         return None
     rng = np.random.default_rng(seed)
     pick = ratios[rng.integers(0, len(ratios), size=(runs, days))]          # (runs, days, 4)
+    return _replay(pick, entry, stop, target, seed, int(len(ratios)))
+
+
+def _replay(pick, entry, stop, target, seed, history):
+    """Shared core: walks every run step by step (stop checked before target) and summarises the outcomes."""
+    runs, days = pick.shape[0], pick.shape[1]
     close = entry * np.cumprod(pick[:, :, 3], axis=1)
     prev = np.concatenate([np.full((runs, 1), entry), close[:, :-1]], axis=1)
     o, h, l = prev * pick[:, :, 0], prev * pick[:, :, 1], prev * pick[:, :, 2]
@@ -778,9 +785,51 @@ def simulate_trade(ratios, entry, stop, target, runs=SIM_RUNS, days=SIM_DAYS, se
     else:
         verdict = f"Strongly toward the {side}"
     pct = np.percentile(close, [5, 25, 50, 75, 95], axis=0)
-    return {"runs": runs, "days": days, "seed": seed, "history_days": int(len(ratios)),
+    return {"runs": runs, "days": days, "seed": seed, "history_days": history,
             "entry": entry, "stop": stop, "target": target, "target_r": tgt_r,
             "p_target": pt, "p_stop": ps, "p_open": po, "p_green": green, "avg_r": float(r_mult.mean()),
             "need": need, "got": got, "verdict": verdict, "favourable": decided > 0 and gap >= 5,
             "exit_px": exit_px, "exit_day": day + 1, "outcome": outcome, "r": r_mult,
             "final_pct": np.percentile(exit_px, [5, 50, 95]), "fan": pct, "sample": close[:200]}
+
+
+# ---- intraday version: 5-minute bars, the rest of one session ---------------------------------------------------
+SIM_MIN_DAYS_INTRADAY = 10
+
+
+def intraday_pools(df):
+    """5-minute bars as ratios to the previous bar's close (the first bar of a day: to the previous day's last close),
+    grouped by clock time ('09:15', '09:20' ...). Returns (pools, number of days of history)."""
+    d = df[["Open", "High", "Low", "Close"]].astype(float).dropna()
+    prev = d["Close"].shift(1)
+    r = d.div(prev, axis=0).iloc[1:]
+    ok = (r > 0).all(axis=1) & np.isfinite(r).all(axis=1) & \
+         (r["High"] >= r[["Open", "Close"]].max(axis=1) - 1e-9) & (r["Low"] <= r[["Open", "Close"]].min(axis=1) + 1e-9)
+    r = r[ok]
+    slots = r.index.strftime("%H:%M")
+    pools = {k: g.to_numpy() for k, g in r.groupby(slots)}
+    return pools, int(pd.Index(d.index.normalize()).nunique())
+
+
+def simulate_intraday(pools, times, entry, stop, target, history_days, runs=SIM_RUNS, seed=19):
+    """Replays the rest of a session from a buy at the open of the first bar in `times`: for each clock time, every run
+    draws a real 5-minute bar from that same time of day on a random past day. Exits at the stop or target (stop checked first, a gap through either exits
+    at the bar's open), otherwise sells at the close of the last bar. None if the history or plan is not usable."""
+    if history_days < SIM_MIN_DAYS_INTRADAY or not times or not (stop < entry < target):
+        return None
+    allbars = np.concatenate(list(pools.values())) if pools else np.empty((0, 4))
+    if len(allbars) < 200:
+        return None
+    rng = np.random.default_rng(seed)
+    pick = np.empty((runs, len(times), 4))
+    for j, tm in enumerate(times):
+        pool = pools.get(tm)
+        if pool is None or len(pool) < 10:            # a thin time slot borrows from all bars
+            pool = allbars
+        pick[:, j, :] = pool[rng.integers(0, len(pool), size=runs)]
+    # you buy at the open of the first bar, so its jump from the previous close (the overnight gap at 9:15)
+    # has already happened: measure that bar from its own open
+    pick[:, 0, :] = pick[:, 0, :] / pick[:, 0, 0:1]
+    out = _replay(pick, entry, stop, target, seed, history_days)
+    out["times"] = list(times)
+    return out
