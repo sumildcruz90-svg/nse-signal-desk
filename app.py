@@ -1820,7 +1820,10 @@ with tab2:
             st.plotly_chart(figi, width="stretch", config=CHART_CONFIG)
             st.caption("The BUY / SELL signal and trade plan use daily candles. Use intraday charts only to time your entry.")
 
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.6, 0.2, 0.2], vertical_spacing=0.03)
+    has_vol = "Volume" in d and float(d["Volume"].fillna(0).sum()) > 0
+    nrows = 4 if has_vol else 3
+    fig = make_subplots(rows=nrows, cols=1, shared_xaxes=True, vertical_spacing=0.03,
+                        row_heights=[0.52, 0.16, 0.16, 0.16] if has_vol else [0.6, 0.2, 0.2])
     fig.add_trace(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name="Price"), 1, 1)
     for col, colr in (("EMA20", "#f39c12"), ("SMA50", "#2980b9"), ("SMA200", "#8e44ad")):
         fig.add_trace(go.Scatter(x=d.index, y=d[col], name=col, line=dict(width=1.3, color=colr)), 1, 1)
@@ -1837,12 +1840,31 @@ with tab2:
                          marker_color=np.where(d["MACDhist"] >= 0, "#27ae60", "#c0392b")), 3, 1)
     fig.add_trace(go.Scatter(x=d.index, y=d["MACD"], name="MACD", line=dict(color="#2c3e50", width=1)), 3, 1)
     fig.add_trace(go.Scatter(x=d.index, y=d["MACDsig"], name="Signal", line=dict(color="#e67e22", width=1)), 3, 1)
-    fig.update_layout(height=680, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
+    vol_note = ""
+    if has_vol:
+        up = (d["Close"] >= d["Open"]).to_numpy()
+        avg = d["VolAvg20"] if "VolAvg20" in d else d["Volume"].rolling(20).mean()
+        spike = (d["Volume"] > 1.5 * avg).to_numpy()
+        colors = np.where(up, np.where(spike, "#4cc38a", "rgba(76,195,138,0.45)"),
+                          np.where(spike, "#e5484d", "rgba(229,72,77,0.45)"))
+        fig.add_trace(go.Bar(x=d.index, y=d["Volume"], name="Volume", marker_color=colors,
+                             hovertemplate="%{x|%d %b %Y}<br>Volume %{y:,.0f}<extra></extra>"), 4, 1)
+        fig.add_trace(go.Scatter(x=d.index, y=avg, name="Volume 20-day avg", line=dict(color="#d9a441", width=1.3),
+                                 hovertemplate="20-day average %{y:,.0f}<extra></extra>"), 4, 1)
+        fig.update_yaxes(title_text="Volume", title_font_size=11, row=4, col=1)
+        lv, la = float(d["Volume"].iloc[-1]), float(avg.iloc[-1]) if pd.notna(avg.iloc[-1]) else 0.0
+        if la > 0:
+            x = lv / la
+            vol_note = (f"Volume on the latest day: {lv:,.0f} - {x:.1f}× its 20-day average "
+                        + ("(heavy - a big move on heavy volume is more convincing)" if x >= 1.5 else
+                           "(light - moves on thin volume are less reliable)" if x < 0.7 else "(normal)")
+                        + ". Bright bars = more than 1.5× average; green = closed up, red = closed down. · ")
+    fig.update_layout(height=820 if has_vol else 680, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
                       legend=dict(orientation="h", y=1.02, x=0), dragmode="pan",
                       uirevision=pick)  # keeps your zoom when the page auto-refreshes
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
     if tf == "Daily":
-        st.caption(ZOOM_HINT)
+        st.caption(vol_note + ZOOM_HINT)
         st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
 
     p1, p2 = st.columns([1, 2])
