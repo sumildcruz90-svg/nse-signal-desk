@@ -3,6 +3,7 @@ NSE Stock Signal App - Streamlit UI
 Run:  streamlit run app.py
 """
 import os
+import hashlib
 import html
 import json
 import math
@@ -759,8 +760,33 @@ if loaded is None:
     st.stop()
 uni, note, prices, funds, news, nifty, vix, fx = loaded
 regime = E.market_regime(nifty, vix, BENCH_NAME, VIX_NAME or "VIX")
-results, ind = E.analyse(uni, prices, funds, news, nifty, regime, (wt, wf, wn),
-                         use_fund=M["fund"], bench_name=BENCH_NAME)
+
+
+def _fingerprint(*parts, frames=None):
+    """Cheap fingerprint of the scoring inputs: settings, funds, news, and each price series' length + last bar."""
+    h = hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode())
+    for k in sorted(frames or {}):
+        d = frames[k]
+        if d is None or not len(d):
+            h.update(f"{k}|0".encode())
+            continue
+        h.update(f"{k}|{len(d)}|{d.index[0]}|{d.index[-1]}|{d.iloc[-1].to_numpy().tolist()}".encode())
+    return h.hexdigest()
+
+
+@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
+def c_analyse(key, _uni, _prices, _funds, _news, _nifty, _regime, w, use_fund, bench_name):
+    """Score every stock once per data refresh. Buy / Sell clicks rerun the page; this keeps them fast."""
+    return E.analyse(_uni, _prices, _funds, _news, _nifty, _regime, w, use_fund=use_fund, bench_name=bench_name)
+
+
+def analyse_cached(u, p, f, n, nf, rg, w):
+    key = _fingerprint(mkt, list(u["symbol"]), list(u.get("sector", [])), f, n, rg, w, M["fund"], BENCH_NAME,
+                       str(datetime.now(E.IST).date()), frames={**p, "__bench__": nf})
+    return c_analyse(key, u, p, f, n, nf, rg, w, M["fund"], BENCH_NAME)
+
+
+results, ind = analyse_cached(uni, prices, funds, news, nifty, regime, (wt, wf, wn))
 by_sym = {r.symbol: r for r in results}
 df = E.results_frame(results)
 
@@ -775,8 +801,7 @@ if extra_syms and not demo:
     xu = pd.DataFrame([{"symbol": s, "name": (xf.get(s, {}).get("shortName") or s), "sector": "Unknown"} for s in xp],
                       columns=["symbol", "name", "sector"])
     if xp:
-        xres, xind = E.analyse(xu, xp, {**funds, **xf}, news, nifty, regime, (wt, wf, wn),
-                               use_fund=M["fund"], bench_name=BENCH_NAME)
+        xres, xind = analyse_cached(xu, xp, {**funds, **xf}, news, nifty, regime, (wt, wf, wn))
         for r in xres:
             by_sym[r.symbol] = r
         ind.update(xind)
@@ -1379,12 +1404,81 @@ def buy_plan(r, cash):
     return max(q, 0), tp, why
 
 
+def _hold_row(r, q, tp):
+    return pd.DataFrame({"Symbol": [r.symbol], "Buy price": [float(r.price) if SMALL else round(float(r.price), 2)], "Qty": [q],
+                         "Stop loss": [float(r.stop) if SMALL else round(float(r.stop), 2)],
+                         "Take profit": [float(tp) if SMALL else round(float(tp), 2)], "Buy date": [today_ts()]})
+
+
+def _buy_many_cb(cands, base, only=None):
+    """Buy the ticked suggestions (or just `only`) in one go: each is re-sized after the ones before it, so
+    together they still respect your cash and risk limits. One save at the end."""
+    picked = [c for c in cands if (c["r"].symbol == only if only else st.session_state.get(c["key"]))]
+    if not picked:
+        st.toast("Tick the trades you want first, then press Buy ticked trades.")
+        return
+    st.session_state.hold = norm_hold(base)
+    added, skipped = [], []
+    for c in picked:
+        r = c["r"]
+        q, tp, why = buy_plan(r, cash_left()[0])
+        if q <= 0:
+            skipped.append(f"{r.symbol} ({why})")
+            continue
+        st.session_state.hold = norm_hold(pd.concat([st.session_state.hold.dropna(how="all"), _hold_row(r, q, tp)],
+                                                    ignore_index=True))
+        added.append(f"{fq(q)} {r.symbol}")
+    set_holdings(st.session_state.hold)
+    if added:
+        st.toast("Added " + ", ".join(added) + ". Buy them at your broker too, with the same stop-loss / target (GTT).")
+    if skipped:
+        st.toast("Not added - no room left: " + "; ".join(skipped))
+
+
+def _sell_many_cb(rows, base, only=None):
+    """Sell the ticked positions (or just row `only`) in one go and move them to Closed trades. One save; Undo works."""
+    picked = [x for x in rows if (x["idx"] == only if only is not None else st.session_state.get(x["key"]))]
+    if not picked:
+        st.toast("Tick the positions you want to sell first, then press Sell ticked.")
+        return
+    st.session_state.last_exit = {"hold": base.copy(), "n_closed": len(st.session_state.closed),
+                                  "text": ", ".join(f"{fq(x['qty'])} {x['sym']} @ ₹{E.px(x['px'])}" for x in picked)}
+    newh, total = base.copy(), 0.0
+    for x in picked:
+        pnl = (x["px"] - x["buy"]) * x["qty"]
+        total += pnl
+        st.session_state.closed.append({
+            "Symbol": x["sym"], "Buy date": x["bdate"], "Qty": x["qty"], "Buy": x["buy"], "Sell": x["px"],
+            "P&L ₹": float(pnl), "Return %": (x["px"] / x["buy"] - 1) * 100,
+            "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": x["why"]})
+        if x["full"] - x["qty"] > 0:
+            newh.loc[x["idx"], "Qty"] = x["full"] - x["qty"]
+        else:
+            newh = newh.drop(index=x["idx"])
+    set_holdings(newh)
+    st.toast(f"Sold {st.session_state.last_exit['text']} (P&L ₹{total:,.0f}) - sell at your broker too.")
+
+
+def _undo_exit():
+    le = st.session_state.get("last_exit")
+    if le:
+        st.session_state.closed = st.session_state.closed[:le["n_closed"]]
+        st.session_state.last_exit = None
+        set_holdings(le["hold"])
+
+
+def _buy_cb(r, q, tp, risk_set=None):
+    """Runs before the page reruns, so a click costs one page run, not two."""
+    if risk_set:
+        st.session_state._risk_set = risk_set
+    buy_now(r, q, tp)
+    if risk_set:
+        st.toast(f"Risk rules changed: {risk_set[0]:g}% risk per trade, {risk_set[1]}% max total risk.")
+
+
 def buy_now(r, q, tp, base=None):
     base = st.session_state.hold if base is None else base
-    row = pd.DataFrame({"Symbol": [r.symbol], "Buy price": [float(r.price) if SMALL else round(float(r.price), 2)], "Qty": [q],
-                        "Stop loss": [float(r.stop) if SMALL else round(float(r.stop), 2)],
-                        "Take profit": [float(tp) if SMALL else round(float(tp), 2)], "Buy date": [today_ts()]})
-    set_holdings(pd.concat([base.dropna(how="all"), row], ignore_index=True))
+    set_holdings(pd.concat([base.dropna(how="all"), _hold_row(r, q, tp)], ignore_index=True))
     st.toast(f"Added {fq(q)} {r.symbol} @ ₹{E.px(r.price)} · stop ₹{E.px(r.stop)} · take-profit ₹{E.px(tp)}. "
              "Buy it at your broker too, and set the same stop-loss / target there (GTT).")
 
@@ -1399,17 +1493,13 @@ def buy_button(r, where):
     fix = risk_fix(r, cash_left()[0]) if q <= 0 else None
     if fix:
         per = r.price - r.stop
-        if st.button(f"Buy {fq(fix['q'])} · needs {fix_label(fix)}", key=f"{where}_fix_{r.symbol}_{st.session_state.hold_ver}",
-                     width="stretch",
+        st.button(f"Buy {fq(fix['q'])} · needs {fix_label(fix)}", key=f"{where}_fix_{r.symbol}_{st.session_state.hold_ver}",
+                     width="stretch", on_click=_buy_cb, args=(r, fix["q"], tp, (fix["pct"], fix["cap"])),
                      help=f"{'1 share' if not FRAC else '0.0001 coin'} risks ₹{per * (0.0001 if FRAC else 1):,.2f} to its stop. "
                           f"Your settings now are {risk_pct:g}% risk per trade and {risk_cap:.0%} total risk. Tapping sets "
                           f"Risk per trade to {fix['pct']:g}% and Max total risk to {fix['cap']}% under Risk rules (for "
                           f"every trade until you change them or reload), and adds {fq(fix['q'])} to My portfolio with "
-                          f"stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. It does not place an order at your broker."):
-            st.session_state._risk_set = (fix["pct"], fix["cap"])
-            buy_now(r, fix["q"], tp)
-            st.toast(f"Risk rules changed: {fix['pct']:g}% risk per trade, {fix['cap']}% max total risk.")
-            st.rerun()
+                          f"stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. It does not place an order at your broker.")
         return
     if q <= 0:
         st.button(why, key=f"{where}_na_{r.symbol}", disabled=True, width="stretch",
@@ -1419,13 +1509,11 @@ def buy_button(r, where):
                    f"buying {'0.0001' if FRAC else '1'}. Change it under Trading capital in the sidebar."
                    if why.startswith("Needs ₹") else None))
         return
-    if st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
-                 type="primary", width="stretch",
+    st.button(f"Buy {fq(q)} @ ₹{E.px(r.price)}", key=f"{where}_buy_{r.symbol}_{st.session_state.hold_ver}",
+                 type="primary", width="stretch", on_click=_buy_cb, args=(r, q, tp),
                  help=f"Adds {fq(q)} to My portfolio with stop-loss ₹{E.px(r.stop)} and take-profit ₹{E.px(tp)}. "
                       "It does not place an order at your broker." + (" " + X.earnings_note(earn.get(r.symbol))
-                                                                       if X.earnings_note(earn.get(r.symbol)) else "")):
-        buy_now(r, q, tp)
-        st.rerun()
+                                                                       if X.earnings_note(earn.get(r.symbol)) else ""))
 
 
 MORE = ["News", "Track record", "Backtest", "How it works"]
@@ -1970,45 +2058,41 @@ with tab4:
         st.caption("One click sells the whole position (Book profit sells half) at your stop-loss / take-profit level if it "
                    "was hit, otherwise at the latest price, and moves it to Closed trades. **It does not sell at your broker** - "
                    "place the sell order in Groww / Upstox too.")
-        icon = {"EXIT": "neg", "BOOK PARTIAL PROFIT": "amb", "REVIEW": "amb", "HOLD": "pos"}
+        icon = {"EXIT": "red", "BOOK PARTIAL PROFIT": "orange", "REVIEW": "orange", "HOLD": "green"}
+        ver = st.session_state.hold_ver
+        xrows = []
         for i, r in out.iterrows():
-            c1, c2 = st.columns([4, 1])
-            c1.markdown(f"<span class='dot {icon.get(r['Action'], '')}'></span>**{r['Symbol']}** · {fq(r['Qty'])} @ ₹{E.px(r['Buy'])} → LTP ₹{E.px(r['LTP'])} "
-                        f"· P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · {r['Action'].capitalize()}", unsafe_allow_html=True)
             full = float(r["Qty"]) if FRAC else int(r["Qty"])
             half = r["Action"] == "BOOK PARTIAL PROFIT" and full > (0.0002 if FRAC else 1)
             qty = (qround(full / 2) or full) if half else full
-            label = f"Book profit ({fq(qty)})" if half else ("Exit now" if r["Action"] == "EXIT" else "Sell")
-            if c2.button(label, key=f"exit_{r['_idx']}_{st.session_state.hold_ver}",
-                         type="primary" if r["Action"] in ("EXIT", "BOOK PARTIAL PROFIT") else "secondary", width="stretch"):
-                px = float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"])
-                pnl = (px - r["Buy"]) * qty
-                st.session_state.last_exit = {"hold": edited.copy(), "n_closed": len(st.session_state.closed),
-                                              "text": f"{fq(qty)} {r['Symbol']} @ ₹{E.px(px)}"}
-                _bd = edited.loc[r["_idx"], "Buy date"] if "Buy date" in edited.columns else None
-                st.session_state.closed.append({
-                    "Symbol": r["Symbol"], "Buy date": pd.Timestamp(_bd).strftime("%d %b %Y") if pd.notna(_bd) else "",
-                    "Qty": qty, "Buy": float(r["Buy"]), "Sell": px,
-                    "P&L ₹": float(pnl), "Return %": (px / r["Buy"] - 1) * 100,
-                    "Exit date": datetime.now(E.IST).strftime("%d %b %Y %H:%M"), "Reason": str(r["Why"]).split(" · ")[0]})
-                newh = edited.copy()
-                if full - qty > 0:
-                    newh.loc[r["_idx"], "Qty"] = full - qty
-                else:
-                    newh = newh.drop(index=r["_idx"])
-                set_holdings(newh)
-                st.toast(f"Sold {fq(qty)} {r['Symbol']} @ ₹{E.px(px)} (P&L ₹{pnl:,.0f}) - sell at your broker too.")
-                st.rerun()
+            _bd = edited.loc[r["_idx"], "Buy date"] if "Buy date" in edited.columns else None
+            xrows.append({"idx": r["_idx"], "key": f"xsel_{r['_idx']}_{ver}", "sym": r["Symbol"], "qty": qty, "full": full,
+                          "half": half, "action": r["Action"], "buy": float(r["Buy"]),
+                          "px": float(r["_px"]) if pd.notna(r["_px"]) else float(r["LTP"]),
+                          "bdate": pd.Timestamp(_bd).strftime("%d %b %Y") if pd.notna(_bd) else "",
+                          "why": str(r["Why"]).split(" · ")[0],
+                          "text": f":{icon.get(r['Action'], 'gray')}[●] **{r['Symbol']}** · {fq(r['Qty'])} @ ₹{E.px(r['Buy'])} → "
+                                  f"LTP ₹{E.px(r['LTP'])} · P&L **₹{r['P&L ₹']:,.0f}** ({r['P&L %']:+.1f}%) · "
+                                  f"{r['Action'].capitalize()}"})
+        with st.form(f"exit_form_{ver}", border=False):
+            for x in xrows:
+                c1, c2 = st.columns([4, 1], vertical_alignment="center")
+                c1.checkbox(x["text"], key=x["key"])
+                label = f"Book profit ({fq(x['qty'])})" if x["half"] else ("Exit now" if x["action"] == "EXIT" else "Sell")
+                c2.form_submit_button(label, key=f"exit_{x['idx']}_{ver}", on_click=_sell_many_cb,
+                                      args=(xrows, edited, x["idx"]), width="stretch",
+                                      type="primary" if x["action"] in ("EXIT", "BOOK PARTIAL PROFIT") else "secondary")
+            if len(xrows) > 1:
+                st.form_submit_button("Sell ticked positions", icon=":material/done_all:", key=f"exit_many_{ver}",
+                                      on_click=_sell_many_cb, args=(xrows, edited), width="stretch")
+                st.caption("Tick several, then press **Sell ticked positions** to sell them all at once.")
 
     le = st.session_state.get("last_exit")
     if le:
         u1, u2 = st.columns([4, 1])
         u1.caption(f"Last sale: {le['text']}. Pressed by mistake? Undo puts it back.")
-        if u2.button("Undo", icon=":material/undo:", width="stretch", key=f"undo_{st.session_state.hold_ver}"):
-            st.session_state.closed = st.session_state.closed[:le["n_closed"]]
-            st.session_state.last_exit = None
-            set_holdings(le["hold"])
-            st.rerun()
+        u2.button("Undo", icon=":material/undo:", width="stretch", key=f"undo_{st.session_state.hold_ver}",
+                  on_click=_undo_exit)
 
     # ---- closed trades
     if st.session_state.closed:
@@ -2100,8 +2184,10 @@ with tab4:
                    + ". Change them under Risk rules in the sidebar.")
     if not sugg:
         st.write("No affordable buy signals right now (or you already hold them). Staying in cash is also a position.")
+    cands = [{"r": r, "key": f"bsel_{r.symbol}_{st.session_state.hold_ver}"} for r, _, _ in sugg]
+    _bform = st.form(f"buy_form_{st.session_state.hold_ver}", border=False) if sugg else st.container()
     for r, q, tp in sugg:
-        with st.container(border=True):
+        with _bform, st.container(border=True):
             c1, c2 = st.columns([4, 1])
             stretched = r.price > r.entry_high
             c1.markdown(
@@ -2116,9 +2202,16 @@ with tab4:
                    "buying now means a wider stop; waiting for a pullback is the plan.</span>" if stretched else "")
                 + earn_html(r.symbol),
                 unsafe_allow_html=True)
-            if c2.button(f"Buy {fq(q)}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary", width="stretch"):
-                buy_now(r, q, tp, base=edited)
-                st.rerun()
+            c2.form_submit_button(f"Buy {fq(q)}", key=f"buy_{r.symbol}_{st.session_state.hold_ver}", type="primary",
+                                  width="stretch", on_click=_buy_many_cb, args=(cands, edited, r.symbol))
+            c2.checkbox("Pick", key=f"bsel_{r.symbol}_{st.session_state.hold_ver}")
+    if len(sugg) > 1:
+        with _bform:
+            st.form_submit_button("Buy ticked trades", icon=":material/done_all:", key=f"buy_many_{st.session_state.hold_ver}",
+                                  on_click=_buy_many_cb, args=(cands, edited), width="stretch")
+            st.caption("Tick **Pick** on several, then press **Buy ticked trades**. Each is re-sized after the ones before "
+                       "it, so together they stay within your cash and risk limits.")
+
 
 # ---------------------------------------------------------------- tab 7: live track record
 @st.cache_data(ttl=300, show_spinner=False)
