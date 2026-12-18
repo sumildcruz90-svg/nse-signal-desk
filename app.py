@@ -564,6 +564,22 @@ with st.sidebar:
                                    "Below ₹50,000 one stock may use your whole capital.")
     if conn and use_bal and conn["amt"] < 500:
         st.caption(f"Your balance ₹{E.px(conn['amt'])} is below the ₹500 minimum, so ₹500 is used.")
+    LEV_FUT, LEV_MIS = 1, 1
+    if M["kind"] == "crypto":
+        LEV_FUT = st.select_slider(
+            "Futures leverage", options=[1, 2, 3, 5, 10], key="lev_fut",
+            format_func=lambda x: "Off (spot)" if x == 1 else f"{x}×",
+            help="Trade coins as futures: you put up only 1/leverage of the position as margin, so the same cash buys "
+                 "a bigger position. The loss at the stop-loss stays at your risk per trade - leverage changes the "
+                 "size, not the rupees at risk. Each trade's leverage is lowered if needed so its stop-loss is hit "
+                 "well before the liquidation price. Futures also charge funding fees. Not investment advice.")
+    elif M["hours"] is not None and M["hours"][0] == "Asia/Kolkata":
+        LEV_MIS = st.select_slider(
+            "Intraday leverage (MIS)", options=[1, 2, 3, 4, 5], key="lev_mis",
+            format_func=lambda x: "Off" if x == 1 else f"{x}×",
+            help="Sizes the intraday practice runs in Stock analysis. MIS lets you buy up to 5× your money for the day "
+                 "(many stocks allow less - check your broker's margin list). The loss at the stop-loss stays at your "
+                 "risk per trade. MIS trades are squared off around 3:20 PM. Swing (delivery) trades never use it.")
     if st.button("Refresh all data", icon=":material/refresh:", width="stretch"):
         st.cache_data.clear()
         st.rerun()
@@ -824,11 +840,20 @@ risk_amt = capital * risk_pct / 100
 CAP_FRAC = 1.0 if capital < 50_000 else 0.20  # small accounts may put all capital in one stock
 
 
+def lev_for(r):
+    """Futures leverage for this coin: your setting, lowered so the stop-loss sits well above the liquidation price
+    (roughly 1/leverage below the entry). Always 1 for stocks, ETFs and spot crypto."""
+    if LEV_FUT <= 1 or r.price <= 0:
+        return 1
+    dist = (r.price - r.stop) / r.price
+    return LEV_FUT if dist <= 0 else max(1, min(LEV_FUT, int(0.8 / dist)))
+
+
 def qty_for(r):
     entry = (r.entry_low + r.entry_high) / 2
     per = max(entry - r.stop, 0.01)
     q = qround(risk_amt / per)
-    return max(0, min(q, qround(capital * CAP_FRAC / entry)))
+    return max(0, min(q, qround(capital * CAP_FRAC * lev_for(r) / entry)))
 
 
 def since_text(r):
@@ -1101,6 +1126,21 @@ def intraday_dialog(sym, ticker):
     if not (stop < entry < target):
         st.warning("The stop-loss must be below the buy price and the target above it.")
         return
+    lev = LEV_MIS if M["hours"] is not None else LEV_FUT
+    if M["hours"] is None and lev > 1:       # keep the stop well above the futures liquidation price
+        lev = max(1, min(lev, int(0.8 * entry / (entry - stop))))
+    cash, per = cash_left()[0], entry - stop
+    q1 = qround(max(0.0, min(risk_amt / per, cash / entry)))
+    ql = qround(max(0.0, min(risk_amt / per, cash * lev / entry)))
+    if ql > 0:
+        st.markdown(f"**Trade size{f' with {lev}× leverage' if lev > 1 else ''}:** {fq(ql)} @ ₹{E.px(entry)} = "
+                    f"₹{ql * entry:,.0f} position · ₹{ql * entry / lev:,.0f} of your money"
+                    f"{' as margin' if lev > 1 else ''} · loss if the stop-loss hits **₹{ql * per:,.0f}** · "
+                    f"gain at target **₹{ql * (target - entry):,.0f}**"
+                    + (f" · without leverage you could buy {fq(q1)}" if lev > 1 and q1 != ql else ""))
+    else:
+        st.caption(f"Your free cash (₹{cash:,.0f}){f' with {lev}× leverage' if lev > 1 else ''} can't buy even one "
+                   f"at this price with your {risk_pct:g}% risk per trade.")
     if M["hours"] is None:
         i0 = session.index(start)
         times = [session[(i0 + k) % len(session)] for k in range(72)]      # 6 hours of 5-minute bars
@@ -1178,7 +1218,9 @@ def earn_html(sym):
 def qty_text(r):
     q = qty_for(r)
     if q > 0:
-        return f"Suggested qty {fq(q)} · risk ₹{risk_amt:,.0f}"
+        L = lev_for(r)
+        return (f"Suggested qty {fq(q)} · risk ₹{risk_amt:,.0f}"
+                + (f" · {L}× futures, margin ₹{q * r.price / L:,.0f}" if L > 1 else ""))
     c = capital_needed(r)
     if c is None:
         return "Stop-loss is above the price - no buy"
@@ -1282,7 +1324,10 @@ def today_ts():
 def cash_left(dfh=None):
     dfh = st.session_state.hold if dfh is None else dfh
     try:
-        invested = float((pd.to_numeric(dfh["Buy price"], errors="coerce") * pd.to_numeric(dfh["Qty"], errors="coerce")).sum())
+        cost = pd.to_numeric(dfh["Buy price"], errors="coerce") * pd.to_numeric(dfh["Qty"], errors="coerce")
+        if LEV_FUT > 1:          # futures: each position ties up only its margin
+            cost = cost / dfh["Symbol"].map(lambda x: lev_for(by_sym[x]) if x in by_sym else LEV_FUT).astype(float)
+        invested = float(cost.sum())
     except Exception:
         invested = 0.0
     return max(0.0, capital - invested), invested
@@ -1314,7 +1359,7 @@ def capital_needed(r):
     (1 share, or 0.0001 of a coin): enough cash after your holdings, risk per trade, the 20% per-stock cap,
     and the total-risk and sector limits. None if no amount of capital would help (stop above the price)."""
     unit = 0.0001 if FRAC else 1
-    cost, risk = r.price * unit, (r.price - r.stop) * unit
+    cost, risk = r.price * unit / lev_for(r), (r.price - r.stop) * unit     # with futures, cost = the margin
     if risk <= 0:
         return None
     _, invested = cash_left()
@@ -1345,7 +1390,7 @@ def need_text(r):
 def raise_pct(r):
     """Risk per trade (0.25% steps) at which 1 share / 0.0001 coin fits, if the 3% slider maximum allows it."""
     per = r.price - r.stop
-    if per <= 0 or capital <= 0 or capital * CAP_FRAC < r.price * (0.0001 if FRAC else 1):
+    if per <= 0 or capital <= 0 or capital * CAP_FRAC * lev_for(r) < r.price * (0.0001 if FRAC else 1):
         return None
     p = math.ceil(per * (0.0001 if FRAC else 1) / capital * 100 / 0.25 - 1e-9) * 0.25
     return p if p <= 3.0 else None
@@ -1361,14 +1406,15 @@ def risk_fix(r, cash):
     unit = 0.0001 if FRAC else 1
     open_risk, sec = exposure()
     room_sec = (capital * sector_cap - sec.get(r.sector, 0.0)) if (M["kind"] == "stock" and r.sector != "Unknown") else float("inf")
-    if qround(max(0.0, min(capital * CAP_FRAC / px, cash / px, room_sec / px))) <= 0:
+    L = lev_for(r)
+    if qround(max(0.0, min(capital * CAP_FRAC * L / px, cash * L / px, room_sec / px))) <= 0:
         return None
     cur_p, cur_t = float(risk_pct), round(risk_cap * 100)
     p = max(cur_p, math.ceil(per * unit / capital * 100 / 0.25 - 1e-9) * 0.25)
     t = max(cur_t, math.ceil((open_risk + per * unit) / capital * 100 - 1e-9))
     if p > 3.0 or t > 20:
         return None
-    q = qround(max(0.0, min(capital * p / 100 / per + 1e-9, capital * CAP_FRAC / px, cash / px, room_sec / px,
+    q = qround(max(0.0, min(capital * p / 100 / per + 1e-9, capital * CAP_FRAC * L / px, cash * L / px, room_sec / px,
                             (capital * t / 100 - open_risk) / per + 1e-9)))
     if q <= 0 or (p == cur_p and t == cur_t):
         return None
@@ -1389,8 +1435,9 @@ def buy_plan(r, cash):
     open_risk, sec = exposure()
     room_risk = capital * risk_cap - open_risk
     room_sec = (capital * sector_cap - sec.get(r.sector, 0.0)) if (M["kind"] == "stock" and r.sector != "Unknown") else float("inf")
-    limits = {"cash": cash / px, "risk": room_risk / per, "sector": room_sec / px}
-    q = qround(max(0.0, min(risk_amt / per, capital * CAP_FRAC / px, *limits.values())))
+    L = lev_for(r)                       # futures: cash and the per-coin cap buy L× as much
+    limits = {"cash": cash * L / px, "risk": room_risk / per, "sector": room_sec / px}
+    q = qround(max(0.0, min(risk_amt / per, capital * CAP_FRAC * L / px, *limits.values())))
     tp = r.target1 if r.target1 > px * 1.005 else px + 2 * per
     why = None
     if q <= 0:
