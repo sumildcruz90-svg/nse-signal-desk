@@ -22,6 +22,7 @@ from plotly.subplots import make_subplots
 import engine as E
 import extras as X
 import options as OP
+import mf as MF
 
 st.set_page_config(page_title="Signal Desk", page_icon=":material/candlestick_chart:", layout="wide")
 
@@ -237,11 +238,12 @@ keep_login(save=AUTH["refresh_token"], key="keeper_save")   # renewal tokens rot
 
 # ---------------------------------------------------------------- market switcher (each market is its own section)
 st.title("Signal Desk")
-mkt = st.segmented_control("Market", list(E.MARKETS) + ["options"],
-                           format_func=lambda k: "Options" if k == "options" else plain(E.MARKETS[k]["label"]),
+mkt = st.segmented_control("Market", list(E.MARKETS) + ["options", "funds"],
+                           format_func=lambda k: {"options": "Options", "funds": "Mutual funds"}.get(k) or plain(E.MARKETS[k]["label"]),
                            key="market", default="india", label_visibility="collapsed") or "india"
 OPTIONS = mkt == "options"              # Nifty 50 / Sensex options: their own page, sharing the Indian sidebar
-M = E.MARKETS["india"] if OPTIONS else E.MARKETS[mkt]
+FUNDS = mkt == "funds"                  # mutual funds: their own page too
+M = E.MARKETS["india"] if (OPTIONS or FUNDS) else E.MARKETS[mkt]
 FRAC, SMALL = M["fractional"], M["small"]          # crypto can be bought in fractions; memecoins cost fractions of ₹1
 BENCH_NAME, VIX_NAME = M["bench_name"], M["vix_name"]
 BENCH_THE = BENCH_NAME if M["kind"] == "crypto" else "the " + BENCH_NAME   # "holding Bitcoin" / "holding the Nifty 50"
@@ -360,6 +362,8 @@ def apply_saved(data):
     st.session_state.watch = {m: list(v) for m, v in (data.get("watch") or {}).items()}
     ob = data.get("options") or {}
     st.session_state.opt_book = {"pos": list(ob.get("pos") or []), "closed": list(ob.get("closed") or [])}
+    mb = data.get("mf") or {}
+    st.session_state.mf_book = {"hold": list(mb.get("hold") or []), "closed": list(mb.get("closed") or [])}
     st.session_state.book_mkt = None   # reload this market's book from what was saved
 
 
@@ -379,7 +383,8 @@ def cloud_payload():
     if st.session_state.get("book_mkt") and "hold" in st.session_state:
         books[st.session_state.book_mkt] = {"hold": st.session_state.hold, "closed": st.session_state.get("closed", [])}
     return {"v": 1, "books": {m: X.book_to_json(b["hold"], b.get("closed", [])) for m, b in books.items()},
-            "watch": st.session_state.watch, "options": st.session_state.get("opt_book", {"pos": [], "closed": []})}
+            "watch": st.session_state.watch, "options": st.session_state.get("opt_book", {"pos": [], "closed": []}),
+            "mf": st.session_state.get("mf_book", {"hold": [], "closed": []})}
 
 
 def persist():
@@ -578,7 +583,7 @@ with st.sidebar:
                  "a bigger position. The loss at the stop-loss stays at your risk per trade - leverage changes the "
                  "size, not the rupees at risk. Each trade's leverage is lowered if needed so its stop-loss is hit "
                  "well before the liquidation price. Futures also charge funding fees. Not investment advice.")
-    elif M["hours"] is not None and M["hours"][0] == "Asia/Kolkata" and not OPTIONS:
+    elif M["hours"] is not None and M["hours"][0] == "Asia/Kolkata" and not (OPTIONS or FUNDS):
         LEV_MIS = st.select_slider(
             "Intraday leverage (MIS)", options=[1, 2, 3, 4, 5], key="lev_mis",
             format_func=lambda x: "Off" if x == 1 else f"{x}×",
@@ -775,6 +780,248 @@ def _auto_refresh():
 
 
 _auto_refresh()
+
+
+# ---------------------------------------------------------------- mutual funds
+st.session_state.setdefault("mf_book", {"hold": [], "closed": []})
+_pc = lambda v: "—" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:+.1%}"
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def c_amfi(demo_):
+    return MF.make_demo()[0] if demo_ else MF.fetch_amfi()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=400)
+def c_mf_hist(code, demo_):
+    return MF.make_demo()[1].get(int(code)) if demo_ else MF.fetch_history(int(code))
+
+
+def mf_bench():
+    """Nifty 50 closes, to compare funds with."""
+    nf = c_demo("india")[4] if demo else c_index("^NSEI", None)[0]
+    return nf["Close"] if nf is not None else None
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=60)
+def c_mf_table(cat, codes, names, houses, demo_):
+    """Returns, risk and a 0-100 score for every fund in a category (histories fetched in parallel)."""
+    fetch = (lambda c: MF.make_demo()[1].get(int(c))) if demo_ else MF.fetch_history
+    hist = MF.fetch_many(list(codes), fetch=fetch)
+    rows = []
+    for c, n, h in zip(codes, names, houses):
+        st_ = MF.stats(hist.get(c))
+        if st_:
+            rows.append({"code": c, "Fund": n, "AMC": h, **{k: st_.get(k) for k in ("1Y", "3Y", "5Y", "vol", "maxdd", "sharpe")}})
+    return MF.rank(pd.DataFrame(rows)) if rows else pd.DataFrame()
+
+
+def _mf_add(code, name, group, amount, when, nav):
+    b = st.session_state.mf_book
+    units = amount / nav
+    b["hold"].append({"id": os.urandom(4).hex(), "code": int(code), "name": name, "group": group, "amount": float(amount),
+                      "units": float(units), "nav": float(nav), "date": when.isoformat()})
+    persist()
+    st.toast(f"Added ₹{amount:,.0f} of {name} ({units:,.3f} units @ ₹{nav:,.4f}). Buy it on your app (Groww, Kite Coin, "
+             "Kuvera, the AMC's site) too.")
+
+
+def _mf_redeem(rows, only=None):
+    picked = [x for x in rows if (x["id"] == only if only else st.session_state.get(x["key"]))]
+    if not picked:
+        st.toast("Tick the funds you want to redeem first, then press Redeem ticked.")
+        return
+    b, ids = st.session_state.mf_book, {x["id"] for x in picked}
+    for x in picked:
+        b["closed"].append({"Fund": x["name"], "Units": round(x["units"], 3), "Invested ₹": round(x["amount"], 2),
+                            "Redeemed ₹": round(x["value"], 2), "P&L ₹": round(x["value"] - x["amount"], 2),
+                            "XIRR": f"{x['xirr']:.1%}" if x["xirr"] is not None else "—", "Bought": x["date"],
+                            "Redeemed": datetime.now(E.IST).strftime("%d %b %Y")})
+    b["hold"] = [h for h in b["hold"] if h["id"] not in ids]
+    persist()
+    st.toast(f"Redeemed {', '.join(x['name'] for x in picked)} - redeem on your fund app too.")
+
+
+def funds_page():
+    st.caption("Mutual funds · every open-ended Indian fund, with NAVs from AMFI and full NAV history from mfapi.in · "
+               "past returns don't promise future returns · Educational tool, not investment advice.")
+    try:
+        lst = c_amfi(demo)
+    except Exception as e:
+        st.error(f"Couldn't download the fund list from AMFI ({e}). Try again in a minute.")
+        return
+    if lst is None or lst.empty:
+        st.error("The AMFI fund list came back empty. Try again in a minute.")
+        return
+    t_find, t_fund, t_mine = st.tabs(["Find funds", "Fund analysis", "My funds"])
+
+    # ---- find: rank every fund in a category
+    with t_find:
+        cats = sorted(lst["category"].unique(), key=lambda c: (not c.startswith("Equity"), not c.startswith("Index"),
+                                                               not c.startswith("Hybrid"), c))
+        f1, f2 = st.columns([3, 1], vertical_alignment="bottom")
+        cat = f1.selectbox("Category", cats, index=cats.index("Equity - Flexi Cap Fund") if "Equity - Flexi Cap Fund" in cats else 0,
+                           key="mf_cat")
+        direct = f2.toggle("Direct plans", value=True, key="mf_direct",
+                           help="Direct plans skip the distributor commission, so the same fund returns more each year. "
+                                "Turn off to see Regular plans.")
+        sub = lst[(lst["category"] == cat) & lst["growth"] & (lst["direct"] == direct)].drop_duplicates("code").head(60)
+        if sub.empty:
+            st.info("No growth-option funds in this category.")
+        else:
+            with st.spinner(f"Checking {len(sub)} funds…"):
+                tbl = c_mf_table(cat, tuple(int(c) for c in sub["code"]), tuple(sub["name"]), tuple(sub["house"]), demo)
+            if tbl.empty:
+                st.warning("Couldn't download NAV histories for this category. Try again in a minute.")
+            else:
+                show = tbl[["Verdict", "Score", "Fund", "1Y", "3Y", "5Y", "maxdd", "vol", "sharpe", "AMC"]].rename(
+                    columns={"maxdd": "Worst fall (3Y)", "vol": "Swings / yr", "sharpe": "Return per risk"})
+                for c in ("1Y", "3Y", "5Y", "Worst fall (3Y)", "Swings / yr"):
+                    show[c] = show[c] * 100
+                ev = st.dataframe(
+                    show, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+                    key=f"mf_tbl_{cat}_{direct}",
+                    column_config={c: st.column_config.NumberColumn(c, format="%.1f%%") for c in
+                                   ("1Y", "3Y", "5Y", "Worst fall (3Y)", "Swings / yr")} |
+                                  {"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%d"),
+                                   "Return per risk": st.column_config.NumberColumn(format="%.2f")})
+                sel = ev.selection.rows if ev and ev.selection else []
+                if sel:
+                    st.session_state.mf_pick = int(tbl.iloc[sel[0]]["code"])
+                    st.success(f"Opened **{tbl.iloc[sel[0]]['Fund']}** in *Fund analysis*.")
+                elif st.session_state.get("mf_pick_cat") != (cat, direct):    # new category: open its top fund
+                    st.session_state.mf_pick = int(tbl.iloc[0]["code"])
+                st.session_state.mf_pick_cat = (cat, direct)
+                st.caption("1Y is the last year's return; 3Y and 5Y are yearly averages (CAGR). **Score** ranks funds "
+                           "within this category: 3-year return 35%, 5-year 15%, 1-year 10%, return per unit of risk "
+                           "(Sharpe) 25%, smaller worst fall 15%. Funds younger than 3 years get 20% knocked off. "
+                           "Tap a row to open it in Fund analysis.")
+
+    # ---- one fund in detail
+    with t_fund:
+        pool = lst[lst["growth"]].drop_duplicates("code")
+        opts = list(pool["code"])
+        names = dict(zip(pool["code"], pool["name"]))
+        pick = st.session_state.get("mf_pick", opts[0] if opts else None)
+        code = st.selectbox("Fund", opts, index=opts.index(pick) if pick in opts else 0, key=f"mf_fund_{pick}",
+                            format_func=lambda c: names.get(c, str(c)))
+        row = pool[pool["code"] == code].iloc[0]
+        s = c_mf_hist(int(code), demo)
+        if s is None or len(s) < 30:
+            st.warning("Couldn't download this fund's NAV history. Try again in a minute.")
+        else:
+            b = mf_bench()
+            stt = MF.stats(s, b)
+            st.markdown(f"**{row['name']}** · {row['category']} · {row['house']}")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("NAV", f"₹{stt['nav']:,.4f}", help=f"As of {stt['asof']:%d %b %Y}")
+            m2.metric("1 year", _pc(stt["1Y"]), f"Nifty 50 {_pc(stt.get('b1Y'))}", delta_color="off")
+            m3.metric("3 years (yearly)", _pc(stt["3Y"]), f"Nifty 50 {_pc(stt.get('b3Y'))}", delta_color="off")
+            m4.metric("5 years (yearly)", _pc(stt["5Y"]), f"Nifty 50 {_pc(stt.get('b5Y'))}", delta_color="off")
+            n1, n2, n3, n4 = st.columns(4)
+            n1.metric("Worst fall (3 years)", _pc(stt["maxdd"]), help="Biggest drop from a peak to a low in the last 3 years.")
+            n2.metric("Swings per year", f"{stt['vol']:.1%}" if stt.get("vol") else "—",
+                      help="How much the NAV typically moves in a year (volatility). Lower = smoother.")
+            n3.metric("Return per risk", f"{stt['sharpe']:.2f}" if stt.get("sharpe") is not None else "—",
+                      help="Sharpe ratio: return above a 6.5% safe rate, per unit of swing. Above 1 is good.")
+            n4.metric("Below 1-year high", _pc(stt["dd_now"]))
+            lab, why = MF.timing(s)
+            st.markdown(f"<span class='dot {({'Good time to add': 'pos', 'Stretched': 'neg'}).get(lab, 'amb')}'></span>"
+                        f"**Lump-sum timing: {lab}** - {why} SIPs work at any time.", unsafe_allow_html=True)
+            if stt.get("roll3"):
+                lo, med, hi, neg = stt["roll3"]
+                st.caption(f"Every 3-year stretch since {stt['since']:%b %Y}: worst {lo:+.1%} a year, typical {med:+.1%}, "
+                           f"best {hi:+.1%}; {neg:.0%} of them lost money.")
+            per = st.segmented_control("Period", ["1Y", "3Y", "5Y", "All"], default="3Y", key="mf_per") or "3Y"
+            yrs = {"1Y": 1, "3Y": 3, "5Y": 5}.get(per)
+            w = s[s.index >= s.index[-1] - pd.DateOffset(years=yrs)] if yrs else s
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=w.index, y=w / w.iloc[0] * 100, name="This fund", line=dict(color="#d9a441", width=1.8)))
+            if b is not None:
+                bw = b[(b.index >= w.index[0]) & (b.index <= w.index[-1])]
+                if len(bw):
+                    fig.add_trace(go.Scatter(x=bw.index, y=bw / bw.iloc[0] * 100, name="Nifty 50",
+                                             line=dict(color="#85858b", width=1.2)))
+            fig.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="₹100 invested grows to",
+                              legend=dict(orientation="h", y=1.02, x=0), hovermode="x unified")
+            st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
+
+            st.markdown("#### SIP calculator")
+            q1, q2 = st.columns(2)
+            amt = q1.number_input("Monthly SIP (₹)", min_value=100, max_value=10_00_000, value=5000, step=500, key="mf_sip_amt")
+            yrs_s = q2.selectbox("Started", [1, 3, 5, 10], index=2, format_func=lambda y: f"{y} year{'s' if y > 1 else ''} ago",
+                                 key="mf_sip_yrs")
+            r = MF.sip(s, amt, yrs_s)
+            if r:
+                st.markdown(f"₹{amt:,.0f} a month for {r['months']} months = **₹{r['invested']:,.0f}** put in → worth "
+                            f"**₹{r['value']:,.0f}** today ({'+' if r['gain'] >= 0 else '-'}₹{abs(r['gain']):,.0f}"
+                            + (f", **{r['xirr']:.1%} a year** XIRR" if r["xirr"] is not None else "") + ").")
+            else:
+                st.caption("This fund doesn't have that much history yet.")
+
+            st.markdown("#### Add to My funds")
+            with st.form(f"mf_add_{code}", border=True):
+                a1, a2 = st.columns(2)
+                amount = a1.number_input("Amount invested (₹)", min_value=100.0, value=10000.0, step=500.0)
+                when = a2.date_input("Date", value=s.index[-1].date(), min_value=s.index[0].date(), max_value=s.index[-1].date())
+                navs = s[s.index <= pd.Timestamp(when)]
+                nav_at = float(navs.iloc[-1]) if len(navs) else float(s.iloc[0])
+                st.caption(f"Units are worked out from the NAV on or before that date (₹{nav_at:,.4f} for the date shown "
+                           "when the form opened). Add each SIP instalment or lump sum separately.")
+                if st.form_submit_button("Add to My funds", type="primary", width="stretch"):
+                    navs = s[s.index <= pd.Timestamp(when)]
+                    _mf_add(code, row["name"], row["group"], amount, when, float(navs.iloc[-1]) if len(navs) else float(s.iloc[0]))
+                    st.rerun()
+
+    # ---- my funds
+    with t_mine:
+        book = st.session_state.mf_book
+        if not book["hold"]:
+            st.caption("No funds yet. Open a fund in *Fund analysis* and use **Add to My funds**.")
+        else:
+            latest = dict(zip(lst["code"], lst["nav"]))
+            today = datetime.now(E.IST).date()
+            rows = []
+            for h in book["hold"]:
+                nav = latest.get(h["code"])
+                if nav is None:
+                    sh = c_mf_hist(h["code"], demo)
+                    nav = float(sh.iloc[-1]) if sh is not None and len(sh) else h["nav"]
+                value = h["units"] * nav
+                bought = date.fromisoformat(h["date"])
+                rows.append({"id": h["id"], "key": f"mfsel_{h['id']}", "name": h["name"], "units": h["units"],
+                             "amount": h["amount"], "value": value, "date": h["date"], "nav": nav,
+                             "xirr": MF.xirr([(bought, -h["amount"]), (today, value)]) if (today - bought).days >= 30 else None,
+                             "tax": MF.tax_note(h.get("group", "Equity"), bought, value - h["amount"], today)})
+            inv, val = sum(x["amount"] for x in rows), sum(x["value"] for x in rows)
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Invested", f"₹{inv:,.0f}")
+            k2.metric("Current value", f"₹{val:,.0f}")
+            k3.metric("Gain", f"₹{val - inv:,.0f}", f"{(val / inv - 1) if inv else 0:+.1%}")
+            with st.form("mf_redeem_form", border=False):
+                for x in rows:
+                    c1_, c2_ = st.columns([4, 1], vertical_alignment="center")
+                    c1_.checkbox(f"**{x['name']}** · {x['units']:,.3f} units · ₹{x['amount']:,.0f} → **₹{x['value']:,.0f}** "
+                                 f"({x['value'] / x['amount'] - 1:+.1%}"
+                                 + (f", {x['xirr']:.1%} a year" if x["xirr"] is not None else "")
+                                 + f") · since {date.fromisoformat(x['date']):%d %b %Y} · Tax if sold now: {x['tax']}",
+                                 key=x["key"])
+                    c2_.form_submit_button("Redeem", key=f"mfred_{x['id']}", on_click=_mf_redeem, args=(rows, x["id"]),
+                                           width="stretch")
+                if len(rows) > 1:
+                    st.form_submit_button("Redeem ticked funds", icon=":material/done_all:", key="mfred_many",
+                                          on_click=_mf_redeem, args=(rows,), width="stretch")
+            st.caption("Redeeming here only updates this list - redeem on your fund app too. Many equity funds charge "
+                       "a 1% exit load if sold within a year; ELSS funds are locked in for 3 years.")
+        if book["closed"]:
+            with st.expander(f"Redeemed funds ({len(book['closed'])}) · realised gain "
+                             f"₹{sum(c.get('P&L ₹', 0) for c in book['closed']):,.0f}"):
+                st.dataframe(pd.DataFrame(book["closed"]), hide_index=True, width="stretch")
+
+
+if FUNDS:
+    funds_page()
+    st.stop()
 
 
 # ---------------------------------------------------------------- options: Nifty 50 and Sensex (buy call / buy put)
