@@ -797,9 +797,14 @@ def c_mf_hist(code, demo_):
     return MF.make_demo()[1].get(int(code)) if demo_ else MF.fetch_history(int(code))
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def c_long_index(ticker):
+    return E.fetch_index(ticker, period="max")
+
+
 def mf_bench():
-    """Nifty 50 closes, to compare funds with."""
-    nf = c_demo("india")[4] if demo else c_index("^NSEI", None)[0]
+    """Nifty 50 closes (full history), to compare funds with."""
+    nf = c_demo("india")[4] if demo else c_long_index("^NSEI")
     return nf["Close"] if nf is not None else None
 
 
