@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 from zoneinfo import ZoneInfo
-from datetime import datetime, time as dtime
+from datetime import date, datetime, time as dtime
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,7 @@ from plotly.subplots import make_subplots
 
 import engine as E
 import extras as X
+import options as OP
 
 st.set_page_config(page_title="Signal Desk", page_icon=":material/candlestick_chart:", layout="wide")
 
@@ -236,9 +237,11 @@ keep_login(save=AUTH["refresh_token"], key="keeper_save")   # renewal tokens rot
 
 # ---------------------------------------------------------------- market switcher (each market is its own section)
 st.title("Signal Desk")
-mkt = st.segmented_control("Market", list(E.MARKETS), format_func=lambda k: plain(E.MARKETS[k]["label"]),
+mkt = st.segmented_control("Market", list(E.MARKETS) + ["options"],
+                           format_func=lambda k: "Options" if k == "options" else plain(E.MARKETS[k]["label"]),
                            key="market", default="india", label_visibility="collapsed") or "india"
-M = E.MARKETS[mkt]
+OPTIONS = mkt == "options"              # Nifty 50 / Sensex options: their own page, sharing the Indian sidebar
+M = E.MARKETS["india"] if OPTIONS else E.MARKETS[mkt]
 FRAC, SMALL = M["fractional"], M["small"]          # crypto can be bought in fractions; memecoins cost fractions of ₹1
 BENCH_NAME, VIX_NAME = M["bench_name"], M["vix_name"]
 BENCH_THE = BENCH_NAME if M["kind"] == "crypto" else "the " + BENCH_NAME   # "holding Bitcoin" / "holding the Nifty 50"
@@ -270,7 +273,7 @@ def _secret(name, default=None):
 
 UPSTOX_CFG = {"key": _secret("UPSTOX_API_KEY"), "secret": _secret("UPSTOX_API_SECRET"),
               "redirect": _secret("UPSTOX_REDIRECT_URI", "https://nse-signal-desk.streamlit.app")}
-GRP = X.BROKER_GROUP[mkt]                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
+GRP = X.BROKER_GROUP.get(mkt, "in")                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
 st.session_state.setdefault("conns", {})  # one read-only connection per broker group, kept in this session only
 st.session_state.setdefault("broker_errs", {})
 st.session_state.setdefault("capital_input", 500_000)
@@ -355,6 +358,8 @@ def apply_saved(data):
         h, c = X.book_from_json(b)
         st.session_state.books[m] = {"hold": h, "closed": c, "last_exit": None}
     st.session_state.watch = {m: list(v) for m, v in (data.get("watch") or {}).items()}
+    ob = data.get("options") or {}
+    st.session_state.opt_book = {"pos": list(ob.get("pos") or []), "closed": list(ob.get("closed") or [])}
     st.session_state.book_mkt = None   # reload this market's book from what was saved
 
 
@@ -374,7 +379,7 @@ def cloud_payload():
     if st.session_state.get("book_mkt") and "hold" in st.session_state:
         books[st.session_state.book_mkt] = {"hold": st.session_state.hold, "closed": st.session_state.get("closed", [])}
     return {"v": 1, "books": {m: X.book_to_json(b["hold"], b.get("closed", [])) for m, b in books.items()},
-            "watch": st.session_state.watch}
+            "watch": st.session_state.watch, "options": st.session_state.get("opt_book", {"pos": [], "closed": []})}
 
 
 def persist():
@@ -573,7 +578,7 @@ with st.sidebar:
                  "a bigger position. The loss at the stop-loss stays at your risk per trade - leverage changes the "
                  "size, not the rupees at risk. Each trade's leverage is lowered if needed so its stop-loss is hit "
                  "well before the liquidation price. Futures also charge funding fees. Not investment advice.")
-    elif M["hours"] is not None and M["hours"][0] == "Asia/Kolkata":
+    elif M["hours"] is not None and M["hours"][0] == "Asia/Kolkata" and not OPTIONS:
         LEV_MIS = st.select_slider(
             "Intraday leverage (MIS)", options=[1, 2, 3, 4, 5], key="lev_mis",
             format_func=lambda x: "Off" if x == 1 else f"{x}×",
@@ -770,6 +775,326 @@ def _auto_refresh():
 
 
 _auto_refresh()
+
+
+# ---------------------------------------------------------------- options: Nifty 50 and Sensex (buy call / buy put)
+st.session_state.setdefault("opt_book", {"pos": [], "closed": []})
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_angel_contracts():
+    return OP.angel_contracts()
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False)
+def c_opt_signal(idx, key, _df, _vix, w):
+    """The index's own technical signal, from the same analysis the stocks use (no fundamentals or news)."""
+    name = OP.INDICES[idx]["name"]
+    uni_ = pd.DataFrame([{"symbol": idx, "name": name, "sector": "Index"}])
+    reg = E.market_regime(_df, _vix, name, "India VIX")
+    res, ind_ = E.analyse(uni_, {idx: _df}, {}, [], None, reg, w, use_fund=False, bench_name=name)
+    return (res[0] if res else None), ind_.get(idx), reg
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False, max_entries=200)
+def c_opt_sim(key, _df, S, p, days):
+    return OP.simulate(_df, S, p, days)
+
+
+def opt_index_data(idx):
+    """(daily index prices, India VIX prices). Demo mode uses the synthetic Nifty."""
+    if demo:
+        c = c_demo("india")[4]["Close"] * (1 if idx == "NIFTY" else 3.28)
+        o = c.shift().fillna(c)
+        return pd.DataFrame({"Open": o, "High": np.maximum(o, c) * 1.003, "Low": np.minimum(o, c) * 0.997,
+                             "Close": c, "Volume": 0.0}), None
+    return c_index(OP.INDICES[idx]["ticker"], "^INDIAVIX")
+
+
+def _opt_buy(p, lots):
+    b = st.session_state.opt_book
+    b["pos"].append({"id": os.urandom(4).hex(), "idx": p["idx"], "expiry": p["expiry"].isoformat(),
+                     "strike": p["strike"], "kind": p["kind"], "lots": int(lots), "lot": int(p["lot"]),
+                     "buy": float(p["premium"]), "stop": float(p["stop"]), "target": float(p["target"]),
+                     "time": datetime.now(E.IST).strftime("%d %b %Y %H:%M"),
+                     "source": "Angel One" if p["live"] else "estimate"})
+    persist()
+    st.toast(f"Added {lots} lot{'s' if lots > 1 else ''} of {OP.contract_name(p['idx'], p['expiry'], p['strike'], p['kind'])} "
+             f"@ ₹{p['premium']:,.2f}. Buy it at your broker too and place the stop-loss there.")
+
+
+def _opt_sell(rows, only=None):
+    picked = [x for x in rows if (x["id"] == only if only else st.session_state.get(x["key"]))]
+    if not picked:
+        st.toast("Tick the option trades you want to sell first, then press Sell ticked.")
+        return
+    b, ids, total = st.session_state.opt_book, {x["id"] for x in picked}, 0.0
+    for x in picked:
+        pnl = (x["ltp"] - x["buy"]) * x["qty"]
+        total += pnl
+        b["closed"].append({"Contract": x["name"], "Lots": x["lots"], "Qty": x["qty"], "Buy": x["buy"], "Sell": x["ltp"],
+                            "P&L ₹": float(pnl), "Return %": (x["ltp"] / x["buy"] - 1) * 100 if x["buy"] else 0.0,
+                            "Bought": x["time"], "Sold": datetime.now(E.IST).strftime("%d %b %Y %H:%M"),
+                            "Reason": x["why"]})
+    b["pos"] = [p for p in b["pos"] if p["id"] not in ids]
+    persist()
+    st.toast(f"Sold {', '.join(x['name'] for x in picked)} (P&L ₹{total:,.0f}) - sell at your broker too.")
+
+
+def options_page():
+    now = datetime.now(E.IST)
+    book = st.session_state.opt_book
+    st.caption("Index options · Nifty 50 (NSE, weekly on Tuesday) and Sensex (BSE, weekly on Thursday) · buying calls "
+               "and puts only, so the most a trade can lose is the premium paid · Educational tool, not investment advice.")
+    c1, c2 = st.columns([1, 2])
+    idx = c1.segmented_control("Index", list(OP.INDICES), format_func=lambda k: OP.INDICES[k]["name"],
+                               default="NIFTY", key="opt_idx") or "NIFTY"
+    exps = OP.expiries(idx, now)
+    dflt = next((e for e in exps if OP.trading_days_left(e, now) >= 2), exps[0])
+    exp = c2.selectbox("Expiry", exps, index=exps.index(dflt), key=f"opt_exp_{idx}",
+                       format_func=lambda e: f"{e:%a %d %b} · {OP.trading_days_left(e, now)} trading day"
+                                             f"{'s' if OP.trading_days_left(e, now) > 1 else ''} left · lot {OP.lot_size(idx, e)}")
+    df, vix_df = opt_index_data(idx)
+    if df is None or len(df) < 200:
+        st.error(f"Couldn't download {OP.INDICES[idx]['name']} prices from Yahoo Finance. Try **Refresh all data**.")
+        return
+    S = float(df["Close"].iloc[-1])
+    vol = float(vix_df["Close"].iloc[-1]) / 100 if vix_df is not None and len(vix_df) else 0.13
+    res, dfi, _reg = c_opt_signal(idx, f"{len(df)}|{df.index[-1]}|{S}", df, vix_df, (wt, wf, wn))
+    strikes = OP.strikes_around(S, idx, 8)
+
+    # ---- live prices from Angel One, if connected
+    conn = st.session_state.conns.get("in")
+    angel = bool(conn and conn.get("broker") == "Angel One" and not demo)
+    live, live_err, contracts = {}, None, {}
+    if angel:
+        try:
+            with st.spinner("Getting live option prices from Angel One…"):
+                contracts = c_angel_contracts()
+                live = OP.angel_quotes(conn["creds"]["session"], contracts, idx, exp, strikes)
+            if live.get("spot"):
+                S = float(live["spot"])
+        except Exception as e:
+            live_err = str(e) or type(e).__name__
+            live = {}
+    atm_k = OP.atm(S, idx)
+    if live:
+        st.success(f"Live prices from your Angel One login · {OP.INDICES[idx]['name']} {S:,.2f}", icon=":material/bolt:")
+    elif angel:
+        st.warning(f"Angel One prices unavailable ({live_err}) - showing estimates from India VIX instead.")
+    else:
+        st.info(f"Option prices are **estimates** from India VIX ({vol:.1%}) - usually within a few rupees of the real "
+                "price, but check your broker before trading. Log in to **Angel One** under *Connect your Indian "
+                "broker* in the sidebar for live prices.", icon=":material/info:")
+
+    want = OP.direction(res.signal) if res else None
+    m1, m2, m3, m4 = st.columns(4)
+    chg = (S / float(df["Close"].iloc[-2]) - 1) if len(df) > 1 else 0.0
+    m1.metric(OP.INDICES[idx]["name"], f"{S:,.0f}", f"{chg:+.2%}")
+    m2.metric("India VIX", f"{vol * 100:.2f}" if vix_df is not None else "—",
+              help="Expected yearly swing of the Nifty, in %. Higher = options cost more.")
+    m3.metric("Index signal", {"CE": "Buy Call", "PE": "Buy Put"}.get(want, "Wait"),
+              help="From the same technical analysis as stocks: trend, momentum, Supertrend, RSI and MACD of the index.")
+    m4.metric("Expected move by expiry", f"±{S * vol * math.sqrt(OP.years_to(exp, now)):,.0f}",
+              help="About two times in three, the index ends inside this range (from India VIX).")
+    if res is not None:
+        with st.expander(f"Why the index signal says {({'CE': 'Buy Call', 'PE': 'Buy Put'}.get(want, 'Wait'))}"):
+            st.markdown("\n".join(f"- {plain(x)}" for x in res.reasons_tech) or "No strong signals.")
+    if want is None:
+        st.info("No clear direction on the index right now, so the plan is **wait**. You can still look at calls and puts below.")
+
+    # ---- the trade
+    st.markdown("#### Trade plan")
+    t1, t2 = st.columns(2)
+    kind = t1.segmented_control("Option", ["CE", "PE"], default=want or "CE", key=f"opt_kind_{idx}",
+                                format_func=lambda k: "Call (CE) - gains if the index rises" if k == "CE"
+                                else "Put (PE) - gains if the index falls") or (want or "CE")
+    strike = t2.selectbox("Strike", strikes, index=strikes.index(atm_k) if atm_k in strikes else 8, key=f"opt_k_{idx}",
+                          format_func=lambda k: f"{k:,.0f}" + (" · at the money" if k == atm_k else
+                                                                (" · cheaper, needs a bigger move" if (k > atm_k) == (kind == "CE")
+                                                                 else " · costlier, moves more like the index")))
+    lv = live.get((float(strike), kind), {}) if live else {}
+    p = OP.plan(idx, S, res, vol, exp, kind, strike, live_premium=lv.get("ltp") or None, now=now)
+    if live.get("lot"):
+        p["lot"] = int(live["lot"])
+    risk_amt_o = capital * risk_pct / 100
+    used = sum(x["buy"] * x["lots"] * x["lot"] for x in book["pos"])
+    cash_o = max(0.0, capital - used)
+    lots, why = OP.size(p, risk_amt_o, cash_o)
+    days = OP.trading_days_left(exp, now)
+    s = c_opt_sim(f"{idx}|{exp}|{kind}|{strike}|{p['premium']}|{p['stop']}|{p['target']}|{df.index[-1]}", df, S, p, days)
+    name = OP.contract_name(idx, exp, strike, kind)
+    lot = p["lot"]
+    with st.container(border=True):
+        st.markdown(f"**{'Buy Call' if kind == 'CE' else 'Buy Put'} · {name}** @ **₹{p['premium']:,.2f}** "
+                    f"({'live' if p['live'] else 'estimate'})")
+        st.markdown(
+            f"- **Stop-loss:** ₹{p['stop']:,.2f} ({p['stop'] / p['premium'] - 1:+.0%}) - roughly where the option is if the "
+            f"index goes {'below' if kind == 'CE' else 'above'} {p['u_stop']:,.0f}\n"
+            f"- **Target:** ₹{p['target']:,.2f} ({p['target'] / p['premium'] - 1:+.0%}) - roughly where it is if the index "
+            f"reaches {p['u_target']:,.0f}\n"
+            f"- **One lot** = {lot} units: costs ₹{p['premium'] * lot:,.0f} · loses ₹{(p['premium'] - p['stop']) * lot:,.0f} "
+            f"at the stop · gains ₹{(p['target'] - p['premium']) * lot:,.0f} at the target\n"
+            f"- **How it moves:** about ₹{abs(p['greeks']['delta']):.2f} for every 1-point index move; loses about "
+            f"₹{abs(p['greeks']['theta']):.2f} a day to time decay (per unit)")
+        if s:
+            s = dict(s, cost=p["premium"] * lot)
+            lab, cls, why_v = OP.verdict(s)
+            st.markdown(f"<span class='dot {cls}'></span> **{lab}** · {s['runs']:,} practice runs to expiry · out of 100: "
+                        f"**{s['p_target'] * 100:.0f}** hit the target, **{s['p_stop'] * 100:.0f}** hit the stop, "
+                        f"{(s['p_exp_win'] + s['p_exp_loss']) * 100:.0f} were held to expiry "
+                        f"({s['p_exp_win'] * 100:.0f} with a profit) · average ₹{s['avg_lot']:+,.0f} per lot",
+                        unsafe_allow_html=True)
+            st.caption(why_v)
+        if want and kind != want:
+            st.warning(f"This goes against the index signal ({'Buy Call' if want == 'CE' else 'Buy Put'}).")
+        if exp == now.date():
+            st.warning("This option expires **today** - it can lose most of its value within hours.")
+        if lots > 0:
+            st.button(f"Buy {lots} lot{'s' if lots > 1 else ''} ({lots * lot} qty) @ ₹{p['premium']:,.2f}", type="primary",
+                      width="stretch", on_click=_opt_buy, args=(p, lots), key=f"opt_buy_{idx}_{len(book['pos'])}",
+                      help=f"Sized so the loss at the stop is within your {risk_pct:g}% risk per trade "
+                           f"(₹{risk_amt_o:,.0f}) and the cost within your free cash (₹{cash_o:,.0f}). Adds it to "
+                           "My option trades below - it does not place an order at your broker.")
+        else:
+            st.button(why, disabled=True, width="stretch", key=f"opt_nobuy_{idx}",
+                      help="Try a strike further from the money (cheaper), raise Risk per trade, or add capital.")
+        if s:
+            with st.expander("See the practice runs"):
+                figp = go.Figure()
+                xs = list(range(s["days"] + 1))
+                for row in s["paths"]:
+                    figp.add_trace(go.Scatter(x=xs, y=row, mode="lines", line=dict(width=0.6, color="rgba(217,164,65,0.18)"),
+                                              hoverinfo="skip", showlegend=False))
+                for y, nm, col in ((p["target"], "Target", "#4cc38a"), (p["stop"], "Stop-loss", "#e5484d"),
+                                   (p["premium"], "Buy price", "#ededed")):
+                    figp.add_hline(y=y, line=dict(color=col, width=1, dash="dash"), annotation_text=f"{nm} ₹{y:,.2f}")
+                figp.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="Trading days from now",
+                                   yaxis_title="Option price (₹)")
+                st.plotly_chart(figp, width="stretch", config=CHART_CONFIG)
+                st.caption(f"Each faint line is one practice run (200 of {s['runs']:,} drawn). Every run strings together real "
+                           f"daily moves of the {OP.INDICES[idx]['name']} from the last 500 days, values the option each day "
+                           "(prices checked once a day), and sells at the stop-loss (checked first) or target, or holds to "
+                           "expiry, where it settles at the difference between the index and the strike.")
+
+    # ---- option chain
+    st.markdown("#### Option chain")
+    rows = []
+    T = OP.years_to(exp, now)
+    for k in strikes:
+        row = {"Strike": f"{k:,.0f}" + ("  ◀ ATM" if k == atm_k else "")}
+        for kd, lab in (("CE", "Call"), ("PE", "Put")):
+            q = live.get((float(k), kd), {}) if live else {}
+            px_ = q.get("ltp") or OP.price(S, k, T, vol, kd)
+            iv_k = OP.implied_vol(px_, S, k, T, kd) if q.get("ltp") else vol
+            row[f"{lab} ₹"] = round(float(px_), 2)
+            row[f"{lab} Δ"] = round(OP.greeks(S, k, T, iv_k or vol, kd)["delta"], 2)
+            if live:
+                row[f"{lab} OI"] = q.get("oi")
+        rows.append(row)
+    cols = (["Call OI"] if live else []) + ["Call Δ", "Call ₹", "Strike", "Put ₹", "Put Δ"] + (["Put OI"] if live else [])
+    st.dataframe(pd.DataFrame(rows)[cols], hide_index=True, width="stretch")
+    st.caption(("Live last-traded prices and open interest from Angel One." if live else
+                "Estimated prices from India VIX (same volatility for every strike; real prices of far strikes are "
+                "often a little higher).") + " Δ (delta) = how many rupees the option moves for a 1-point index move.")
+
+    # ---- index chart with the plan's levels
+    d = (dfi if dfi is not None else df).iloc[-120:]
+    figi = go.Figure()
+    if {"Open", "High", "Low"} <= set(d.columns):
+        figi.add_trace(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name=idx))
+    else:
+        figi.add_trace(go.Scatter(x=d.index, y=d["Close"], name=idx, line=dict(color="#ededed", width=1.4)))
+    if "EMA20" in d:
+        figi.add_trace(go.Scatter(x=d.index, y=d["EMA20"], name="EMA20", line=dict(width=1.2, color="#d9a441")))
+    for y, nm, col in ((p["u_target"], "Index target", "#4cc38a"), (p["u_stop"], "Index stop", "#e5484d")):
+        figi.add_hline(y=y, line=dict(color=col, width=1, dash="dash"), annotation_text=f"{nm} {y:,.0f}")
+    figi.update_layout(height=380, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=10, b=10),
+                       legend=dict(orientation="h", y=1.02, x=0), dragmode="pan", uirevision=idx)
+    figi.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    st.plotly_chart(figi, width="stretch", config=CHART_CONFIG)
+
+    # ---- my option trades
+    st.markdown("#### My option trades")
+    open_rows, settle = [], []
+    live_pos = {}
+    if angel and contracts and book["pos"]:
+        try:
+            live_pos = OP.angel_ltp(conn["creds"]["session"], contracts, book["pos"])
+        except Exception:
+            live_pos = {}
+    spot, vols = {}, {}
+    for pos in book["pos"]:
+        i_ = pos["idx"]
+        if i_ not in spot:
+            dfx, vx = opt_index_data(i_)
+            spot[i_] = (S if i_ == idx else float(dfx["Close"].iloc[-1])) if dfx is not None else None
+            vols[i_] = float(vx["Close"].iloc[-1]) / 100 if vx is not None and len(vx) else vol
+        e_ = date.fromisoformat(pos["expiry"])
+        if spot[i_] is None:
+            continue
+        if e_ < now.date() or (e_ == now.date() and now.time() >= OP.CLOSE):
+            settle.append(pos)
+            continue
+        ltp = live_pos.get(pos["id"]) or round(float(OP.price(spot[i_], pos["strike"], OP.years_to(e_, now), vols[i_], pos["kind"])), 2)
+        act, why_a = OP.position_action(pos, ltp, now, res.signal if (res and i_ == idx) else None)
+        qty = pos["lots"] * pos["lot"]
+        open_rows.append({"id": pos["id"], "key": f"osel_{pos['id']}", "name": OP.contract_name(i_, e_, pos["strike"], pos["kind"]),
+                          "lots": pos["lots"], "qty": qty, "buy": pos["buy"], "ltp": float(ltp), "time": pos["time"],
+                          "act": act, "why": why_a, "live": pos["id"] in live_pos})
+    if settle:          # expired: cash-settled at the intrinsic value (index close vs strike)
+        for pos in settle:
+            dfx, _ = opt_index_data(pos["idx"])
+            e_ = date.fromisoformat(pos["expiry"])
+            closes = dfx["Close"][dfx.index.date <= e_] if dfx is not None else pd.Series(dtype=float)
+            ix = float(closes.iloc[-1]) if len(closes) else spot.get(pos["idx"]) or 0.0
+            val = max(ix - pos["strike"], 0.0) if pos["kind"] == "CE" else max(pos["strike"] - ix, 0.0)
+            qty = pos["lots"] * pos["lot"]
+            book["closed"].append({"Contract": OP.contract_name(pos["idx"], e_, pos["strike"], pos["kind"]), "Lots": pos["lots"],
+                                   "Qty": qty, "Buy": pos["buy"], "Sell": round(val, 2), "P&L ₹": (val - pos["buy"]) * qty,
+                                   "Return %": (val / pos["buy"] - 1) * 100 if pos["buy"] else 0.0, "Bought": pos["time"],
+                                   "Sold": e_.strftime("%d %b %Y") + " (expiry)", "Reason": f"Expired - settled at index {ix:,.0f}"})
+        ids = {p_["id"] for p_ in settle}
+        book["pos"] = [p_ for p_ in book["pos"] if p_["id"] not in ids]
+        persist()
+        st.info(f"{len(settle)} option trade(s) expired and were settled at the index close - see Closed option trades.")
+    if not open_rows:
+        st.caption("No open option trades. Use the Buy button above to add one.")
+    else:
+        inv = sum(x["buy"] * x["qty"] for x in open_rows)
+        cur = sum(x["ltp"] * x["qty"] for x in open_rows)
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Invested", f"₹{inv:,.0f}")
+        a2.metric("Current value", f"₹{cur:,.0f}")
+        a3.metric("P&L", f"₹{cur - inv:,.0f}", f"{(cur / inv - 1) if inv else 0:+.1%}")
+        icon_c = {"EXIT": "red", "BOOK PROFIT": "green", "REVIEW": "orange", "HOLD": "gray"}
+        with st.form("opt_exit_form", border=False):
+            for x in open_rows:
+                c1_, c2_ = st.columns([4, 1], vertical_alignment="center")
+                c1_.checkbox(f":{icon_c[x['act']]}[●] **{x['name']}** · {x['lots']} lot ({x['qty']}) @ ₹{x['buy']:,.2f} → "
+                             f"₹{x['ltp']:,.2f}{'' if x['live'] else ' est.'} · P&L **₹{(x['ltp'] - x['buy']) * x['qty']:,.0f}** · "
+                             f"{x['act'].capitalize()} - {x['why']}", key=x["key"])
+                c2_.form_submit_button("Exit now" if x["act"] == "EXIT" else "Sell", key=f"osell_{x['id']}",
+                                       on_click=_opt_sell, args=(open_rows, x["id"]), width="stretch",
+                                       type="primary" if x["act"] in ("EXIT", "BOOK PROFIT") else "secondary")
+            if len(open_rows) > 1:
+                st.form_submit_button("Sell ticked option trades", icon=":material/done_all:", key="osell_many",
+                                      on_click=_opt_sell, args=(open_rows,), width="stretch")
+        st.caption("Selling here only updates this list - sell at your broker too. Prices marked *est.* are estimates.")
+    if book["closed"]:
+        with st.expander(f"Closed option trades ({len(book['closed'])}) · realised P&L "
+                         f"₹{sum(c.get('P&L ₹', 0) for c in book['closed']):,.0f}"):
+            st.dataframe(pd.DataFrame(book["closed"]), hide_index=True, width="stretch")
+    st.caption("SEBI's studies found about 9 in 10 individual F&O traders lost money. Options lose value every day "
+               "(time decay), so a trade can lose even when the index moves your way slowly. Charges: brokerage, STT, "
+               "exchange fees and GST apply at your broker. Not investment advice.")
+
+
+if OPTIONS:
+    options_page()
+    st.stop()
+
+
 loaded = load_all()
 if loaded is None:
     st.error("Price download failed (internet / Yahoo Finance blocked?). Switch on **Demo mode** in the sidebar to try the app.")
