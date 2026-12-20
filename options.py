@@ -28,6 +28,11 @@ INDICES = {
     "SENSEX": {"name": "Sensex", "ticker": "^BSESN", "step": 100, "weekday": 3, "exch": "BSE", "seg": "BFO",
                "day": "Thursday", "angel_index": ("BSE", "99919000")},
 }
+# The rules that held up in the 10-year Nifty test (chosen on 2017-2022, confirmed on 2023-2026 data the
+# search never saw): enter only on the first day of a new signal (calls only on STRONG BUY), buy 2 strikes in
+# the money, an expiry at least 8 trading days away, stop-loss -35% and target +70% of the premium, and sell
+# 2 trading days before expiry at the latest.
+TESTED = {"min_days": 8, "itm": 2, "stop": 0.35, "target": 0.70, "exit_before": 2}
 # Exchange holidays that fall on an expiry day in the window shown; the expiry moves to the trading day before.
 HOLIDAYS = {date(2026, 12, 25), date(2027, 1, 26)}
 
@@ -152,12 +157,33 @@ def strikes_around(S: float, idx: str, n: int = 8) -> list[float]:
 
 # ---------------------------------------------------------------- the trade plan
 def direction(signal: str) -> str | None:
-    """Index signal → which option to buy. None = no clear direction, wait."""
+    """Index signal → which option it points to. None = no clear direction."""
     if signal in ("STRONG BUY", "BUY"):
         return "CE"
     if signal == "SELL / EXIT":
         return "PE"
     return None
+
+
+def tested_entry(res) -> tuple[str | None, str]:
+    """What the tested rule says today: ('CE' / 'PE' / None, plain reason)."""
+    if res is None:
+        return None, "No index signal available."
+    side = direction(res.signal)
+    if side is None:
+        return None, "No clear direction on the index."
+    if side == "CE" and res.signal != "STRONG BUY":
+        return None, "The index is only a Buy, not a Strong buy - the tested rule waits for a Strong buy before buying calls."
+    if not getattr(res, "fresh", False):
+        n = getattr(res, "sessions", 0)
+        return None, (f"This {'bullish' if side == 'CE' else 'bearish'} signal is {n} sessions old - the tested rule "
+                      "only enters on the first day of a new signal (late entries lost money in the test).")
+    return side, "A new signal started on the latest day - the tested rule enters now (at or near the close)."
+
+
+def tested_strike(S: float, idx: str, kind: str) -> float:
+    step = INDICES[idx]["step"]
+    return atm(S, idx) + (-1 if kind == "CE" else 1) * TESTED["itm"] * step
 
 
 def plan(idx: str, S: float, res, vol: float, expiry: date, kind: str, strike: float,
@@ -179,10 +205,8 @@ def plan(idx: str, S: float, res, vol: float, expiry: date, kind: str, strike: f
     p0 = float(live_premium) if live_premium else est
     iv = implied_vol(p0, S, strike, T, kind) if live_premium else vol
     iv = iv or vol
-    # premium levels: what the option is worth if the index gets there part-way to expiry, kept within
-    # sensible limits for an option buyer - never risk more than 40% of the premium, aim for at most double
-    stop_p = min(max(price(u_stop, strike, T * 0.6, iv, kind), 0.6 * p0), p0 * 0.9)
-    tgt_p = min(max(price(u_target, strike, T * 0.5, iv, kind), p0 * 1.3), p0 * 2.0)
+    # premium levels from the tested rule: stop-loss -35%, target +70% of the premium paid
+    stop_p, tgt_p = p0 * (1 - TESTED["stop"]), p0 * (1 + TESTED["target"])
     u_stop = _index_at(stop_p, strike, T * 0.6, iv, kind, S)
     u_target = _index_at(tgt_p, strike, T * 0.5, iv, kind, S)
     tick = 0.05
@@ -366,7 +390,114 @@ def position_action(pos: dict, ltp: float, now: datetime | None = None, idx_sign
         return "BOOK PROFIT", "Premium reached the target"
     if exp == now.date() and now.time() >= dtime(14, 30):
         return "EXIT", "Expires today - sell before 3:30 PM or it settles at its intrinsic value"
+    if trading_days_left(exp, now) <= TESTED["exit_before"]:
+        return "EXIT", "2 trading days to expiry - the tested rule sells now, before time decay speeds up"
     want = direction(idx_signal or "")
     if want and want != pos["kind"]:
         return "REVIEW", "The index signal has turned the other way"
     return "HOLD", "Within its stop-loss and target"
+
+
+# ---------------------------------------------------------------- track record: replay the tested rule on history
+def _charges(buy_val: float, sell_val: float) -> float:
+    """Brokerage ₹20 an order, exchange fees, STT 0.1% on the sale, stamp duty, 18% GST."""
+    txn = 0.0003503 * (buy_val + sell_val)
+    return 40.0 + txn + 0.001 * sell_val + 0.00003 * buy_val + 0.18 * (40.0 + txn)
+
+
+def index_signals(df: pd.DataFrame, vix: pd.Series | None) -> pd.DataFrame:
+    """The site's index signal for every day (technical score + market-regime penalty, as on the Options page)."""
+    import engine as E
+    d = df.copy()
+    if "Volume" not in d:
+        d["Volume"] = 0.0
+    ind = E.add_indicators(d)
+    t = E.tech_score_series(ind, None)
+    c = ind["Close"]
+    bull = (c > ind["SMA200"]) & (ind["SMA50"] > ind["SMA200"])
+    bear = (c < ind["SMA200"]) & (ind["SMA50"] < ind["SMA200"])
+    v = vix.reindex(ind.index).ffill() if vix is not None else pd.Series(13.0, index=ind.index)
+    pen = np.where(bear, 6.0, np.where(bull | ind["SMA200"].isna(), 0.0, 2.0)) + np.where(v > 20, 3.0, 0.0)
+    score = (0.5 * t + 0.06 * 50) / 0.56 - pen
+    ind["sig"] = E.decide_series(score, t, ind)
+    ind["vix"] = v.fillna(13.0)
+    return ind
+
+
+def backtest(idx: str, df: pd.DataFrame, vix: pd.Series | None, lot: int | None = None, slip: float = 0.5) -> pd.DataFrame:
+    """Replay the tested rule on real index history. Each trade buys the option at the signal day's close,
+    priced from that day's India VIX; it is re-priced every day at the index's low / high / close and sold at the
+    stop-loss (checked first), the target, or 2 trading days before expiry. ₹0.50 slippage each way plus charges.
+    One trade at a time. Returns one row per trade with the profit or loss for one lot."""
+    ind = index_signals(df, vix)
+    days = ind.index
+    lot = lot or lot_size(idx, date.today())
+    grp = ind["sig"].map({"STRONG BUY": 1, "BUY": 1, "SELL / EXIT": -1}).fillna(0)
+    prev = grp.shift(1).fillna(0)
+    step = INDICES[idx]["step"]
+    out, k = [], 250
+    while k < len(days) - 1:
+        r = ind.iloc[k]
+        kind = "CE" if r["sig"] == "STRONG BUY" else ("PE" if r["sig"] == "SELL / EXIT" else None)
+        if kind is None or prev.iloc[k] == grp.iloc[k]:
+            k += 1
+            continue
+        d0 = days[k].date()
+        now0 = datetime.combine(d0, dtime(15, 29), tzinfo=IST)
+        exps = expiries(idx, now0, n=6)
+        exp = next((e for e in exps if trading_days_left(e, now0) >= TESTED["min_days"]), exps[-1])
+        S0, vol0 = float(r["Close"]), float(r["vix"]) / 100
+        K = atm(S0, idx) + (-1 if kind == "CE" else 1) * TESTED["itm"] * step
+        T0 = years_to(exp, now0)
+        p0 = round(float(price(S0, K, T0, vol0, kind)) / 0.05) * 0.05
+        stop_p, tgt_p = p0 * (1 - TESTED["stop"]), p0 * (1 + TESTED["target"])
+        fut = [i for i in range(k + 1, len(days)) if days[i].date() <= exp]
+        if not fut:
+            k += 1
+            continue
+        last_i = fut[-1 - TESTED["exit_before"]] if len(fut) > TESTED["exit_before"] else fut[-1]
+        exit_px = reason = None
+        for j in fut:
+            rj = ind.iloc[j]
+            dj = days[j].date()
+            v = float(rj["vix"]) / 100
+            Tc = max((datetime.combine(exp, CLOSE) - datetime.combine(dj, CLOSE)).total_seconds(), 0) / (365 * 86400)
+            o, h, l, c = (float(rj[x]) for x in ("Open", "High", "Low", "Close"))
+            fav, adv = (h, l) if kind == "CE" else (l, h)
+            p_open = float(price(o, K, Tc + 0.9 / 365, v, kind))
+            if p_open <= stop_p:
+                exit_px, reason = p_open, "Stop-loss (gap)"
+            elif p_open >= tgt_p:
+                exit_px, reason = p_open, "Target (gap)"
+            elif float(price(adv, K, Tc + 0.25 / 365, v, kind)) <= stop_p:
+                exit_px, reason = stop_p, "Stop-loss"
+            elif float(price(fav, K, Tc + 0.25 / 365, v, kind)) >= tgt_p:
+                exit_px, reason = tgt_p, "Target"
+            elif j == last_i:
+                exit_px, reason = float(price(c, K, Tc, v, kind)), "Sold before expiry"
+            if exit_px is not None:
+                break
+        if exit_px is None:
+            break
+        buy, sell = p0 + slip, max(exit_px - slip, 0.0)
+        pnl = (sell - buy) * lot - _charges(buy * lot, sell * lot)
+        out.append({"Bought": d0, "Sold": days[j].date(), "Option": contract_name(idx, exp, K, kind),
+                    "Signal": "Buy Call" if kind == "CE" else "Buy Put", "Index": round(S0), "VIX": round(vol0 * 100, 1),
+                    "Buy ₹": round(p0, 2), "Sell ₹": round(exit_px, 2), "Result": reason, "P&L per lot ₹": round(pnl)})
+        k = j + 1
+    return pd.DataFrame(out)
+
+
+def track_summary(t: pd.DataFrame) -> dict:
+    if t is None or t.empty:
+        return {"trades": 0}
+    pnl = t["P&L per lot ₹"]
+    eq = pnl.cumsum()
+    wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
+    yrs = pd.to_datetime(t["Bought"]).dt.year
+    by_year = t.assign(Year=yrs).groupby("Year")["P&L per lot ₹"].agg(["count", "sum", lambda x: (x > 0).mean()])
+    by_year.columns = ["Trades", "P&L per lot ₹", "Win rate"]
+    return {"trades": len(t), "win": float((pnl > 0).mean()), "avg": float(pnl.mean()), "total": float(pnl.sum()),
+            "pf": float(wins.sum() / max(-losses.sum(), 1e-9)), "maxdd": float((eq - eq.cummax()).min()),
+            "years": by_year, "first": t["Bought"].iloc[0], "last": t["Bought"].iloc[-1],
+            "profit_years": int((by_year["P&L per lot ₹"] > 0).sum()), "n_years": len(by_year)}

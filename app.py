@@ -1048,6 +1048,21 @@ def c_opt_signal(idx, key, _df, _vix, w):
     return (res[0] if res else None), ind_.get(idx), reg
 
 
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def c_opt_track(idx, demo_):
+    """The tested rule replayed on up to 10 years of the index (Yahoo Finance) with India VIX."""
+    if demo_:
+        df_, _ = opt_index_data(idx)
+        vx = None
+    else:
+        df_ = E.fetch_index(OP.INDICES[idx]["ticker"], period="10y")
+        v_ = E.fetch_index("^INDIAVIX", period="10y")
+        vx = v_["Close"] if v_ is not None else None
+    if df_ is None or len(df_) < 300:
+        return None
+    return OP.backtest(idx, df_, vx)
+
+
 @st.cache_data(ttl=LIVE_TTL, show_spinner=False, max_entries=200)
 def c_opt_sim(key, _df, S, p, days):
     return OP.simulate(_df, S, p, days)
@@ -1101,8 +1116,8 @@ def options_page():
     c1, c2 = st.columns([1, 2])
     idx = c1.segmented_control("Index", list(OP.INDICES), format_func=lambda k: OP.INDICES[k]["name"],
                                default="NIFTY", key="opt_idx") or "NIFTY"
-    exps = OP.expiries(idx, now)
-    dflt = next((e for e in exps if OP.trading_days_left(e, now) >= 2), exps[0])
+    exps = OP.expiries(idx, now, n=5)
+    dflt = next((e for e in exps if OP.trading_days_left(e, now) >= OP.TESTED["min_days"]), exps[-1])
     exp = c2.selectbox("Expiry", exps, index=exps.index(dflt), key=f"opt_exp_{idx}",
                        format_func=lambda e: f"{e:%a %d %b} · {OP.trading_days_left(e, now)} trading day"
                                              f"{'s' if OP.trading_days_left(e, now) > 1 else ''} left · lot {OP.lot_size(idx, e)}")
@@ -1139,30 +1154,40 @@ def options_page():
                 "price, but check your broker before trading. Log in to **Angel One** under *Connect your Indian "
                 "broker* in the sidebar for live prices.", icon=":material/info:")
 
-    want = OP.direction(res.signal) if res else None
+    want, want_why = OP.tested_entry(res)
+    lean = OP.direction(res.signal) if res else None          # which way the index leans, even when it's "wait"
     m1, m2, m3, m4 = st.columns(4)
     chg = (S / float(df["Close"].iloc[-2]) - 1) if len(df) > 1 else 0.0
     m1.metric(OP.INDICES[idx]["name"], f"{S:,.0f}", f"{chg:+.2%}")
     m2.metric("India VIX", f"{vol * 100:.2f}" if vix_df is not None else "—",
               help="Expected yearly swing of the Nifty, in %. Higher = options cost more.")
-    m3.metric("Index signal", {"CE": "Buy Call", "PE": "Buy Put"}.get(want, "Wait"),
-              help="From the same technical analysis as stocks: trend, momentum, Supertrend, RSI and MACD of the index.")
+    m3.metric("Tested rule says", {"CE": "Buy Call", "PE": "Buy Put"}.get(want, "Wait"),
+              help="The index signal (trend, momentum, Supertrend, RSI, MACD - the same analysis as stocks) filtered by "
+                   "the rule that held up in the 10-year test: enter only on the first day of a new signal, and buy "
+                   "calls only on a Strong buy.")
     m4.metric("Expected move by expiry", f"±{S * vol * math.sqrt(OP.years_to(exp, now)):,.0f}",
               help="About two times in three, the index ends inside this range (from India VIX).")
+    if want:
+        st.success(f"**{'Buy Call' if want == 'CE' else 'Buy Put'}** - {want_why}", icon=":material/check_circle:")
+    else:
+        st.info(f"**Wait.** {want_why} You can still look at the plan below.", icon=":material/hourglass_empty:")
     if res is not None:
-        with st.expander(f"Why the index signal says {({'CE': 'Buy Call', 'PE': 'Buy Put'}.get(want, 'Wait'))}"):
+        with st.expander(f"Index signal details: {plain(res.signal).capitalize()} for {res.sessions} session"
+                         f"{'s' if res.sessions != 1 else ''}"):
             st.markdown("\n".join(f"- {plain(x)}" for x in res.reasons_tech) or "No strong signals.")
-    if want is None:
-        st.info("No clear direction on the index right now, so the plan is **wait**. You can still look at calls and puts below.")
+            st.caption("Signals are confirmed at the day's close (3:30 PM); during the day they can still change.")
 
     # ---- the trade
     st.markdown("#### Trade plan")
     t1, t2 = st.columns(2)
-    kind = t1.segmented_control("Option", ["CE", "PE"], default=want or "CE", key=f"opt_kind_{idx}",
+    kind = t1.segmented_control("Option", ["CE", "PE"], default=want or lean or "CE", key=f"opt_kind_{idx}",
                                 format_func=lambda k: "Call (CE) - gains if the index rises" if k == "CE"
-                                else "Put (PE) - gains if the index falls") or (want or "CE")
-    strike = t2.selectbox("Strike", strikes, index=strikes.index(atm_k) if atm_k in strikes else 8, key=f"opt_k_{idx}",
-                          format_func=lambda k: f"{k:,.0f}" + (" · at the money" if k == atm_k else
+                                else "Put (PE) - gains if the index falls") or (want or lean or "CE")
+    k_test = OP.tested_strike(S, idx, kind)
+    strike = t2.selectbox("Strike", strikes, index=strikes.index(k_test) if k_test in strikes else 8,
+                          key=f"opt_k_{idx}_{kind}",
+                          format_func=lambda k: f"{k:,.0f}" + (" · tested choice (2 strikes in the money)" if k == k_test else
+                                                                " · at the money" if k == atm_k else
                                                                 (" · cheaper, needs a bigger move" if (k > atm_k) == (kind == "CE")
                                                                  else " · costlier, moves more like the index")))
     lv = live.get((float(strike), kind), {}) if live else {}
@@ -1173,7 +1198,7 @@ def options_page():
     used = sum(x["buy"] * x["lots"] * x["lot"] for x in book["pos"])
     cash_o = max(0.0, capital - used)
     lots, why = OP.size(p, risk_amt_o, cash_o)
-    days = OP.trading_days_left(exp, now)
+    days = max(1, OP.trading_days_left(exp, now) - OP.TESTED["exit_before"])    # the rule sells 2 days before expiry
     s = c_opt_sim(f"{idx}|{exp}|{kind}|{strike}|{p['premium']}|{p['stop']}|{p['target']}|{df.index[-1]}", df, S, p, days)
     name = OP.contract_name(idx, exp, strike, kind)
     lot = p["lot"]
@@ -1181,10 +1206,11 @@ def options_page():
         st.markdown(f"**{'Buy Call' if kind == 'CE' else 'Buy Put'} · {name}** @ **₹{p['premium']:,.2f}** "
                     f"({'live' if p['live'] else 'estimate'})")
         st.markdown(
-            f"- **Stop-loss:** ₹{p['stop']:,.2f} ({p['stop'] / p['premium'] - 1:+.0%}) - roughly where the option is if the "
+            f"- **Stop-loss:** ₹{p['stop']:,.2f} ({p['stop'] / p['premium'] - 1:+.0%}, the tested rule) - roughly where the option is if the "
             f"index goes {'below' if kind == 'CE' else 'above'} {p['u_stop']:,.0f}\n"
             f"- **Target:** ₹{p['target']:,.2f} ({p['target'] / p['premium'] - 1:+.0%}) - roughly where it is if the index "
             f"reaches {p['u_target']:,.0f}\n"
+            f"- **Time exit:** sell by {OP.TESTED['exit_before']} trading days before expiry if neither is hit\n"
             f"- **One lot** = {lot} units: costs ₹{p['premium'] * lot:,.0f} · loses ₹{(p['premium'] - p['stop']) * lot:,.0f} "
             f"at the stop · gains ₹{(p['target'] - p['premium']) * lot:,.0f} at the target\n"
             f"- **How it moves:** about ₹{abs(p['greeks']['delta']):.2f} for every 1-point index move; loses about "
@@ -1199,7 +1225,12 @@ def options_page():
                         unsafe_allow_html=True)
             st.caption(why_v)
         if want and kind != want:
-            st.warning(f"This goes against the index signal ({'Buy Call' if want == 'CE' else 'Buy Put'}).")
+            st.warning(f"This goes against the tested rule ({'Buy Call' if want == 'CE' else 'Buy Put'}).")
+        elif not want:
+            st.caption("The tested rule says **wait** today - this plan is for reference.")
+        if OP.trading_days_left(exp, now) < OP.TESTED["min_days"]:
+            st.caption(f"The tested rule uses an expiry at least {OP.TESTED['min_days']} trading days away - nearer "
+                       "expiries lost money in the test (time decay).")
         if exp == now.date():
             st.warning("This option expires **today** - it can lose most of its value within hours.")
         if lots > 0:
@@ -1228,6 +1259,35 @@ def options_page():
                            f"daily moves of the {OP.INDICES[idx]['name']} from the last 500 days, values the option each day "
                            "(prices checked once a day), and sells at the stop-loss (checked first) or target, or holds to "
                            "expiry, where it settles at the difference between the index and the strike.")
+
+    # ---- track record of the tested rule
+    st.markdown("#### Track record of this rule")
+    with st.spinner("Replaying the rule on past years…"):
+        tr = c_opt_track(idx, demo)
+    if tr is None or tr.empty:
+        st.caption("Couldn't download enough history to run the track record right now.")
+    else:
+        ts = OP.track_summary(tr)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Trades", f"{ts['trades']}", help=f"{ts['first']:%b %Y} to {ts['last']:%b %Y}, one lot each")
+        k2.metric("Won", f"{ts['win']:.0%}")
+        k3.metric("Average per lot", f"₹{ts['avg']:+,.0f}", help="After ₹0.50 slippage each way and all charges.")
+        k4.metric("Worst losing run", f"₹{ts['maxdd']:,.0f}", help="Biggest drop in total profit from a peak, per lot.")
+        st.markdown(f"Total **₹{ts['total']:+,.0f} per lot** · profit factor {ts['pf']:.2f} (wins ÷ losses) · "
+                    f"profitable in **{ts['profit_years']} of {ts['n_years']} years**.")
+        with st.expander("Year by year, and the last 15 trades"):
+            yt = ts["years"].copy()
+            yt["Win rate"] = (yt["Win rate"] * 100).round(0).astype(int).astype(str) + "%"
+            st.dataframe(yt, width="stretch")
+            st.dataframe(tr.tail(15).iloc[::-1], hide_index=True, width="stretch")
+        st.caption("How the test works: every day the index signal is worked out from that day's close. On the first "
+                   "day of a new signal (calls only on a Strong buy) it buys the option 2 strikes in the money with an "
+                   "expiry at least 8 trading days away, priced from that day's India VIX. It then checks the index's "
+                   "daily low/high against the -35% stop-loss (checked first) and +70% target, and sells 2 trading days "
+                   "before expiry otherwise. Includes ₹0.50 slippage each way, brokerage, STT, fees and GST. Prices are "
+                   "estimates (real option prices weren't available), and it uses today's lot size and expiry days for "
+                   "the whole history. The rule was chosen on 2017-2022 data and confirmed on 2023-2026. A good past "
+                   "record does not promise future profits.")
 
     # ---- option chain
     st.markdown("#### Option chain")
