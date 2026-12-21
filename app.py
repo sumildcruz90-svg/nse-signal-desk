@@ -630,9 +630,21 @@ with st.sidebar:
             st.session_state.risk_pct_in, st.session_state.risk_cap_in = st.session_state.pop("_risk_set")
         st.session_state.setdefault("risk_pct_in", 1.0)
         st.session_state.setdefault("risk_cap_in", 6)
-        risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, step=0.25, key="risk_pct_in")
+        AUTO_RISK = st.toggle(
+            "Auto: best risk from past results", key="auto_risk",
+            help="Replays this market's signals over the last 2 years and sets the risk per trade that grew the "
+                 "money fastest in that test, then halves it (\"half-Kelly\") so one bad run can't wipe you out. "
+                 "Capped at 3% per trade and 20% in total. Updates every 12 hours. Past results don't promise "
+                 "future ones - not investment advice.")
+        _ai = st.session_state.get("auto_risk_info", {}).get(mkt) if AUTO_RISK else None
+        if _ai:
+            st.caption(_ai["text"])
+        elif AUTO_RISK:
+            st.caption("Working out your best risk from past results… (first time takes about a minute)")
+        risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, step=0.25, key="risk_pct_in",
+                             disabled=AUTO_RISK)
         max_loss = st.slider("Max loss before exit (%)", 3, 20, 8) / 100
-        risk_cap = st.slider("Max total risk (% of capital)", 2, 20, key="risk_cap_in",
+        risk_cap = st.slider("Max total risk (% of capital)", 2, 20, key="risk_cap_in", disabled=AUTO_RISK,
                              help="Buy buttons won't let the loss-if-every-stop-is-hit go above this share of your capital.") / 100
         sector_cap = st.slider("Max in one sector (% of capital)", 10, 100, 40,
                                help="Buy buttons won't put more than this share of your capital into one sector "
@@ -2187,6 +2199,7 @@ def _buy_cb(r, q, tp, risk_set=None):
     """Runs before the page reruns, so a click costs one page run, not two."""
     if risk_set:
         st.session_state._risk_set = risk_set
+        st.session_state.auto_risk = False          # you chose a risk for this trade, so auto stops changing it
     buy_now(r, q, tp)
     if risk_set:
         st.toast(f"Risk rules changed: {risk_set[0]:g}% risk per trade, {risk_set[1]}% max total risk.")
@@ -3020,6 +3033,54 @@ def c_bench_long(bench):
 def c_backtest(key, _prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target, bench_name, fractional):
     return E.run_backtest(_prices, _nifty, years, bt_cap, bt_risk, max_pos, thr, cost, regime, target,
                           bench_name=bench_name, fractional=fractional)
+
+
+def best_risk(tr: pd.DataFrame) -> dict:
+    """Risk per trade that grew money fastest on these trades (Kelly), halved for safety.
+    R multiple = a trade's result in units of its risk (+2 = won twice what it risked, -1 = hit the stop)."""
+    R = tr["R multiple"].replace([np.inf, -np.inf], np.nan).dropna().clip(-3, 10).to_numpy() if len(tr) else np.array([])
+    out = {"n": len(R), "win": float((R > 0).mean()) if len(R) else 0.0, "avg": float(R.mean()) if len(R) else 0.0}
+    if len(R) < 30 or out["avg"] <= 0:
+        out.update(full=0.0, per=0.25, cap=2)
+        return out
+    fs = np.arange(0.0025, 0.3001, 0.0025)
+    growth = [np.log1p(f * R).mean() for f in fs]
+    full = float(fs[int(np.argmax(growth))])
+    per = min(3.0, max(0.25, np.floor(full / 2 * 400) / 4))       # half-Kelly, in 0.25% steps, 0.25-3%
+    out.update(full=full * 100, per=float(per), cap=int(min(20, max(2, round(per * 6)))))
+    return out
+
+
+if st.session_state.get("auto_risk") and not (OPTIONS or FUNDS):
+    try:
+        with st.sidebar, st.spinner("Working out your best risk from past results…"):
+            if demo:
+                ar_prices, ar_bench = prices, nifty
+            else:
+                ar_prices = c_prices_long(tuple(uni["symbol"]), M["suffix"], M["usd"])
+                ar_bench = c_bench_long(M["bench"])
+            ar = c_backtest(("auto", demo, mkt, index_name, len(ar_prices)), ar_prices, ar_bench, 1 if demo else 2,
+                            500_000.0, 1.0, 10, 65, 0.5 if M["kind"] == "crypto" else 0.15, True, True,
+                            BENCH_NAME, FRAC)
+        if "error" in ar:
+            raise ValueError(ar["error"])
+        b = best_risk(ar["trades"])
+        if b["full"] > 0:
+            text = (f"Set from {b['n']} past trades ({b['win']:.0%} won, average {b['avg']:+.2f}× the risk). "
+                    f"Fastest growth was at {b['full']:.1f}% a trade; using half"
+                    f"{' (capped at 3%)' if b['per'] >= 3 else ''}: **{b['per']:g}% per trade, {b['cap']}% total**.")
+        elif b["n"] < 30:
+            text = f"Only {b['n']} past trades - too few to judge, so risk is kept at the minimum (0.25%)."
+        else:
+            text = (f"These signals lost money over {b['n']} past trades (average {b['avg']:+.2f}× the risk), so "
+                    "risk is kept at the minimum (0.25%). The best bet is not to size up.")
+        st.session_state.setdefault("auto_risk_info", {})[mkt] = {"text": text}
+        if (st.session_state.risk_pct_in, st.session_state.risk_cap_in) != (b["per"], b["cap"]):
+            st.session_state._risk_set = (b["per"], b["cap"])
+            st.rerun()
+    except Exception as e:
+        st.session_state.setdefault("auto_risk_info", {})[mkt] = {
+            "text": f"Couldn't work out the best risk right now ({e}), so your settings are unchanged."}
 
 
 with tab6:
