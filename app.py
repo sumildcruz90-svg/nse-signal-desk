@@ -275,7 +275,14 @@ def _secret(name, default=None):
 
 UPSTOX_CFG = {"key": _secret("UPSTOX_API_KEY"), "secret": _secret("UPSTOX_API_SECRET"),
               "redirect": _secret("UPSTOX_REDIRECT_URI", "https://nse-signal-desk.streamlit.app")}
-GRP = X.BROKER_GROUP.get(mkt, "in")                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
+GRP = X.BROKER_GROUP.get(mkt, "in")
+# Most leverage each broker usually gives: intraday (MIS) for Indian brokers, futures for crypto exchanges.
+# Indian intraday leverage is capped near 5x by SEBI's peak-margin rules; crypto is capped at 10x on this site.
+BROKER_LEV = {"Zerodha (Kite)": 5, "Angel One": 5, "Dhan": 5, "Upstox": 4, "Groww": 4,
+              "CoinDCX": 10, "WazirX": 10, "Binance": 10, "Alpaca": 1}
+BROKER_ALIAS = {"Zerodha": "Zerodha (Kite)"}     # connection name → name in the broker lists
+BROKERS_FOR = {"in": ["Zerodha (Kite)", "Groww", "Upstox", "Angel One", "Dhan"], "us": ["Alpaca"],
+               "cx": ["CoinDCX", "WazirX", "Binance"]}                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
 st.session_state.setdefault("conns", {})  # one read-only connection per broker group, kept in this session only
 st.session_state.setdefault("broker_errs", {})
 st.session_state.setdefault("capital_input", 500_000)
@@ -575,6 +582,31 @@ with st.sidebar:
     if conn and use_bal and conn["amt"] < 500:
         st.caption(f"Your balance ₹{E.px(conn['amt'])} is below the ₹500 minimum, so ₹500 is used.")
     LEV_FUT, LEV_MIS = 1, 1
+    lev_grp = "cx" if M["kind"] == "crypto" else (
+        "in" if M["hours"] is not None and M["hours"][0] == "Asia/Kolkata" and not (OPTIONS or FUNDS) else None)
+    if lev_grp:
+        # pick a broker / exchange → its maximum leverage is set automatically (you can still lower it)
+        names = BROKERS_FOR[lev_grp]
+        bkey, skey = f"lev_broker_{lev_grp}", ("lev_fut" if lev_grp == "cx" else "lev_mis")
+        tkey = f"ticket_broker_{lev_grp}"                           # the trade ticket follows the same broker
+
+        def _pick_broker():
+            if st.session_state.get(bkey) is None:
+                return
+            st.session_state[skey] = BROKER_LEV[st.session_state[bkey]]
+            st.session_state[tkey] = st.session_state[bkey]
+        if conn and st.session_state.get(f"_lev_auto_{lev_grp}") != conn["broker"]:
+            linked = BROKER_ALIAS.get(conn["broker"], conn["broker"])      # a connected broker is picked for you
+            if linked in names:
+                st.session_state[bkey] = linked
+                _pick_broker()
+            st.session_state[f"_lev_auto_{lev_grp}"] = conn["broker"]
+        st.selectbox("Your exchange" if lev_grp == "cx" else "Your broker", names, key=bkey, index=None,
+                     placeholder="Choose to set leverage automatically",
+                     on_change=_pick_broker,
+                     format_func=lambda b: f"{b} · up to {BROKER_LEV[b]}×" if BROKER_LEV[b] > 1 else f"{b} · no leverage",
+                     help="Choosing your broker sets the leverage below to the most it usually allows. Many stocks "
+                          "or coins allow less - check your broker's margin list, and lower it below if you want.")
     if M["kind"] == "crypto":
         LEV_FUT = st.select_slider(
             "Futures leverage", options=[1, 2, 3, 5, 10], key="lev_fut",
@@ -2297,8 +2329,6 @@ BROKER_WEB = {"Zerodha (Kite)": "https://kite.zerodha.com/", "Groww": "https://g
               "Upstox": "https://pro.upstox.com/", "Angel One": "https://www.angelone.in/trade/",
               "Dhan": "https://web.dhan.co/", "Alpaca": "https://app.alpaca.markets/", "CoinDCX": "https://coindcx.com/trade",
               "WazirX": "https://wazirx.com/exchange", "Binance": "https://www.binance.com/en/trade"}
-BROKERS_FOR = {"in": ["Zerodha (Kite)", "Groww", "Upstox", "Angel One", "Dhan"], "us": ["Alpaca"],
-               "cx": ["CoinDCX", "WazirX", "Binance"]}
 GTT_HOWTO = {
     "Zerodha (Kite)": "Search the stock → **Buy** → product **CNC**, type **Limit**, enter qty and price → tap **GTT** "
                       "and switch on **Stoploss** and **Target** → enter the two prices → **Buy**. Kite then keeps a "
