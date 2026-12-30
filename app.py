@@ -21,10 +21,11 @@ from plotly.subplots import make_subplots
 
 import engine as E
 import extras as X
+import ui as UI
 import options as OP
 import mf as MF
 
-st.set_page_config(page_title="Signal Desk", page_icon=":material/candlestick_chart:", layout="wide")
+st.set_page_config(page_title="Candlewick", page_icon=":material/candlestick_chart:", layout="wide")
 
 st.markdown("""
 <style>
@@ -77,6 +78,22 @@ button{transition:background-color .15s cubic-bezier(.22,1,.36,1),border-color .
 .c-sim-n{display:block;font-size:12px;color:#85858b;margin-left:14px}
 [class*="st-key-hidden_"]{display:none}
 </style>""", unsafe_allow_html=True)
+UI.apply()          # the terminal-style skin (display only) goes on top of the base styles above
+
+
+def _flag(name, default):
+    """On/off setting from Streamlit secrets (true/false, 1/0, on/off); `default` when it isn't set."""
+    try:
+        v = st.secrets.get(name, default)
+    except Exception:
+        v = default
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+# Guest mode: people can use the app without signing in. Guests get a private, temporary session: nothing is
+# read from or written to the database, and nothing survives closing the tab. Sign-in still works for saved
+# accounts. To require sign-in again, set GUEST_MODE = "false" in Streamlit secrets (no code change needed).
+GUEST_MODE = _flag("GUEST_MODE", True)
 
 # Plotly: scroll wheel zooms, drag pans, double-click resets
 CHART_CONFIG = {"scrollZoom": True, "displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
@@ -205,15 +222,20 @@ if not st.session_state.get("auth"):
                 except X.AuthError:
                     st.session_state.forget_login = True     # expired or revoked - forget it
                     st.rerun()
-    st.title("Signal Desk")
-    st.write("Log in to see today's signals and keep your own portfolio, watchlist and trade history. "
-             "Each account only sees its own data.")
+if not st.session_state.get("auth") and not (GUEST_MODE and not st.session_state.get("want_login")):
+    UI.hero("Market signals · risk-sized trades · backtests", None, "Sign in to start")
+    _lp_left, _lp_right = st.container(key="lp_wrap").columns([3, 2], gap="large")
+    with _lp_left:
+        _feats = UI.landing_top()
+    _lp_box = _lp_right.container(border=True)
+    _lp_box.markdown("#### Sign in to Candlewick")
+    _lp_box.caption("Log in to see today's signals and keep your own portfolio, watchlist and trade history.")
     if "login_link" not in st.session_state:
         st.session_state.login_link = _start_login()
     _ll = st.session_state.login_link
     if st.session_state.get("auth_err"):
-        st.error(st.session_state.auth_err)
-    l1, l2 = st.columns(2)
+        _lp_box.error(st.session_state.auth_err)
+    l1, l2 = _lp_box, _lp_box
     with l1:
         st.markdown("##### With GitHub")
         st.link_button("Continue with GitHub", X.github_login_url(_ll["challenge"], _ll["redirect"]),
@@ -230,14 +252,39 @@ if not st.session_state.get("auth"):
                                "it logs you in there. Check spam if it doesn't arrive in a minute.")
                 except X.AuthError as e:
                     st.error(str(e))
-    st.caption("You stay logged in on this device until you press Log out. Educational tool, not investment advice.")
+    _lp_box.caption("You stay logged in on this device until you press Log out. Educational tool, not investment advice.")
+    if GUEST_MODE:
+        _lp_box.button("Continue as guest", width="stretch", on_click=lambda: st.session_state.update(want_login=False))
+    UI.landing_features(_feats)
+    UI.footer()
     st.stop()
 
-AUTH = st.session_state.auth
-keep_login(save=AUTH["refresh_token"], key="keeper_save")   # renewal tokens rotate, so store the latest one
+GUEST = not st.session_state.get("auth")          # only possible when GUEST_MODE is on
+if GUEST:
+    # a random id for this browser session only - never a real account, never sent to the database
+    st.session_state.setdefault("guest_id", "guest-" + secrets.token_hex(8))
+    AUTH = {"user_id": st.session_state.guest_id, "guest": True, "name": "Guest"}
+else:
+    AUTH = st.session_state.auth
+    keep_login(save=AUTH["refresh_token"], key="keeper_save")   # renewal tokens rotate, so store the latest one
 
 # ---------------------------------------------------------------- market switcher (each market is its own section)
-st.title("Signal Desk")
+def _hero_status():
+    """Open / closed light for the brand bar (display only; the app's own market_open() still decides refreshes)."""
+    k = st.session_state.get("market") or "india"
+    m_ = E.MARKETS.get(k, E.MARKETS["india"])
+    now = datetime.now(E.IST)
+    if m_["hours"] is None:
+        return True, "CRYPTO · LIVE 24/7", now
+    tz, a, b = m_["hours"]
+    t = now.astimezone(ZoneInfo(tz))
+    k2 = k if k in E.MARKETS else "india"
+    is_open = t.weekday() < 5 and not X.is_holiday(k2, t.date()) and dtime(*a) <= t.time() <= dtime(*b)
+    name = "NYSE / NASDAQ" if k == "foreign" else "NSE"
+    return is_open, f"{name} · {'MARKET OPEN' if is_open else 'MARKET CLOSED'}", now
+
+
+UI.hero("Market signals · risk-sized trades · 10,000-run simulations", *_hero_status())
 mkt = st.segmented_control("Market", list(E.MARKETS) + ["options", "funds"],
                            format_func=lambda k: {"options": "Options", "funds": "Mutual funds"}.get(k) or plain(E.MARKETS[k]["label"]),
                            key="market", default="india", label_visibility="collapsed") or "india"
@@ -285,6 +332,10 @@ BROKERS_FOR = {"in": ["Zerodha (Kite)", "Groww", "Upstox", "Angel One", "Dhan"],
                "cx": ["CoinDCX", "WazirX", "Binance"]}                 # Indian stocks + ETFs share a broker; crypto + memecoins share an exchange
 st.session_state.setdefault("conns", {})  # one read-only connection per broker group, kept in this session only
 st.session_state.setdefault("broker_errs", {})
+if st.session_state.get("_conn_owner") != AUTH["user_id"]:   # someone else in this tab (guest <-> account, or
+    st.session_state.conns = {}                              # another account): drop broker logins made before,
+    st.session_state.broker_errs = {}                        # so they never carry over to a different person
+    st.session_state._conn_owner = AUTH["user_id"]
 st.session_state.setdefault("capital_input", 500_000)
 
 
@@ -374,6 +425,11 @@ def apply_saved(data):
     st.session_state.book_mkt = None   # reload this market's book from what was saved
 
 
+if GUEST and st.session_state.get("_loaded_user") != AUTH["user_id"]:   # guest: start empty, load nothing
+    apply_saved({})
+    st.session_state.alerts_code = None
+    st.session_state.kite_api_key = None
+    st.session_state._loaded_user = AUTH["user_id"]
 if st.session_state.get("_loaded_user") != AUTH["user_id"]:     # first run after logging in: load this account's data
     try:
         _saved = X.load_portfolio(AUTH) or {}
@@ -396,6 +452,9 @@ def cloud_payload():
 
 def persist():
     """Save everything to this account (and to the encrypted copy the Telegram alerts read, if linked)."""
+    if GUEST:                        # guests: kept in this browser tab only, never written anywhere
+        st.session_state.sync_msg = ("ok", "Guest session - kept in this tab only, not saved")
+        return
     if st.session_state.get("_loaded_user") != AUTH["user_id"]:
         return                       # never overwrite saved data we failed to load
     a = ensure_fresh()
@@ -415,7 +474,9 @@ def persist():
 
 TG_TOKEN = _secret("TELEGRAM_BOT_TOKEN")
 TG_BOT = _secret("TELEGRAM_BOT_USERNAME", X.BOT_USERNAME)
-if st.session_state.get("_tg_loaded") != AUTH["user_id"]:
+if GUEST:
+    st.session_state.tg_link = None
+elif st.session_state.get("_tg_loaded") != AUTH["user_id"]:
     try:
         st.session_state.tg_link = X.get_alert_link(AUTH)
         st.session_state._tg_loaded = AUTH["user_id"]
@@ -527,8 +588,14 @@ with st.sidebar:
     _who = AUTH.get("name") or AUTH.get("email") or "your account"
     a1, a2 = st.columns([3, 2])
     a1.markdown(f"**{_who}**")
-    a2.button("Log out", on_click=logout, width="stretch")
-    st.caption("Holdings, closed trades and watchlists save to your account automatically.")
+    if GUEST:
+        a2.button("Sign in", on_click=lambda: st.session_state.update(want_login=True), width="stretch")
+        st.caption("Guest mode: your holdings, trades and watchlist stay in this browser tab only and are lost when "
+                   "you close or reload it. Sign in to save them. Telegram alerts and the live track record need "
+                   "an account.")
+    else:
+        a2.button("Log out", on_click=logout, width="stretch")
+        st.caption("Holdings, closed trades and watchlists save to your account automatically.")
     if st.session_state.sync_msg:
         _k, _t = st.session_state.sync_msg
         (st.caption if _k == "ok" else st.error)(_t)
@@ -670,7 +737,9 @@ with st.sidebar:
         st.caption("Messages when a stock **turns bullish**, when one of your holdings hits its **stop-loss / target / "
                    "exit signal**, and a **daily summary** at 4:10 PM - even with this page closed. Checked every "
                    "30 min in market hours (crypto every 2 h); exchange holidays are skipped.")
-        if not TG_TOKEN:
+        if GUEST:
+            st.info("Sign in to turn on Telegram alerts - they need a saved account.")
+        elif not TG_TOKEN:
             st.info("Telegram alerts aren't switched on for this website yet (the owner needs to add the bot).")
         elif _tl and _tl.get("chat_id"):
             st.success("Alerts go to your Telegram")
@@ -892,6 +961,8 @@ def _mf_redeem(rows, only=None):
 
 
 def funds_page():
+    if demo:
+        st.warning("Demo mode: the funds, NAVs and returns below are synthetic sample data, not real funds.")
     st.caption("Mutual funds · every open-ended Indian fund, with NAVs from AMFI and full NAV history from mfapi.in · "
                "past returns don't promise future returns · Educational tool, not investment advice.")
     try:
@@ -1070,6 +1141,7 @@ def funds_page():
 
 if FUNDS:
     funds_page()
+    UI.footer()
     st.stop()
 
 
@@ -1154,6 +1226,8 @@ def _opt_sell(rows, only=None):
 
 def options_page():
     now = datetime.now(E.IST)
+    if demo:
+        st.warning("Demo mode: the index levels, VIX and option prices below are synthetic sample data.")
     book = st.session_state.opt_book
     st.caption("Index options · Nifty 50 (NSE, weekly on Tuesday) and Sensex (BSE, weekly on Thursday) · buying calls "
                "and puts only, so the most a trade can lose is the premium paid · Educational tool, not investment advice.")
@@ -1448,12 +1522,14 @@ def options_page():
 
 if OPTIONS:
     options_page()
+    UI.footer()
     st.stop()
 
 
 loaded = load_all()
 if loaded is None:
     st.error("Price download failed (internet / Yahoo Finance blocked?). Switch on **Demo mode** in the sidebar to try the app.")
+    UI.footer()
     st.stop()
 uni, note, prices, funds, news, nifty, vix, fx = loaded
 regime = E.market_regime(nifty, vix, BENCH_NAME, VIX_NAME or "VIX")
@@ -1950,6 +2026,15 @@ c4.metric("Above 200-DMA", f"{above200:.0%}", help="Share of stocks trading abov
 c5.metric("News mood", f"{mood:+.2f}", "positive" if mood > 0.05 else ("negative" if mood < -0.05 else "neutral"),
           delta_color="normal" if mood > 0.05 else ("inverse" if mood < -0.05 else "off"))
 c6.metric("Buy / exit ideas", f"{counts.get('STRONG BUY', 0) + counts.get('BUY', 0)} / {counts.get('SELL / EXIT', 0)}")
+_tape = []
+if "nifty" in regime:
+    _tape.append((BENCH_NAME, f"{regime['nifty']:,.0f}", regime["nifty_chg"] * 100 if "nifty_chg" in regime else None))
+if VIX_NAME and "vix" in regime:
+    _tape.append((VIX_NAME, f"{regime['vix']:.2f}", None))
+if len(df):
+    for _, _r in df.sort_values("Score", ascending=False).head(18).iterrows():
+        _tape.append((str(_r["Symbol"]), "₹" + E.px(_r["Price"]), float(_r["1D %"]) if pd.notna(_r["1D %"]) else None))
+UI.ticker(_tape)
 for n_ in regime.get("notes", []):
     st.info(n_)
 
@@ -2687,7 +2772,8 @@ with tab4:
     b1, b2 = st.columns(2)
     if b1.button("Save holdings"):
         set_holdings(edited)
-        st.success("Saved to your account." if st.session_state.sync_msg and st.session_state.sync_msg[0] == "ok"
+        st.success("Updated for this browser tab only (guest mode - sign in to save)." if GUEST else
+                   "Saved to your account." if st.session_state.sync_msg and st.session_state.sync_msg[0] == "ok"
                    else "Could not save - see the message at the top of the sidebar.")
     b2.download_button("Download holdings CSV", edited.to_csv(index=False).encode(), "holdings.csv", "text/csv")
 
@@ -2965,7 +3051,17 @@ with tab4:
 # ---------------------------------------------------------------- tab 7: live track record
 @st.cache_data(ttl=300, show_spinner=False)
 def c_track(_uid):
+    # One cached copy for everyone, on purpose: the track record is a single shared row (app_state key 'track',
+    # readable by every signed-in account), not per-user data. The leading underscore keeps the account id out of
+    # the cache key. Never cache per-user data (portfolios, alert links) this way.
     return X.get_track(AUTH)
+
+
+def signed_in_track():
+    """The track record for signed-in accounts only. Guests never reach the cached copy above."""
+    if GUEST:
+        return [], None
+    return c_track(AUTH["user_id"])
 
 
 with tab7:
@@ -2973,9 +3069,11 @@ with tab7:
     st.caption("Unlike the backtest, this is recorded live: the Telegram alert robot saves every new BUY signal the moment "
                "it appears, then scores it on the following days - **target hit**, **stop-loss hit**, or closed at the "
                f"market price after {X.TRACK_DAYS} trading days. Nothing is replayed with hindsight.")
-    if True:
+    if GUEST:
+        st.info("The live track record is shown after you sign in.")
+    else:
         try:
-            track, upd = c_track(AUTH["user_id"])
+            track, upd = signed_in_track()
         except X.SyncError as e:
             track, upd = [], None
             st.error(str(e))
@@ -3273,3 +3371,5 @@ below 50-DMA with negative MACD, RSI > 78 with profit, your profit target reache
 **This is an educational screening tool, not investment advice.** Signals are rule-based and will often be wrong; data can be delayed
 or missing. Always confirm with your own research or a SEBI-registered adviser, and never risk money you can't afford to lose.
 """)
+
+UI.footer()      # credit line at the very bottom of the page
