@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Candlewick</title>
+<meta name="description" content="Candlewick is a web app for studying Indian and US stocks, ETFs, crypto, Nifty and Sensex options, and mutual funds, with rule-based signals, position sizing and practice simulations. Educational tool, not investment advice.">
+<meta property="og:title" content="Candlewick">
+<meta property="og:description" content="Rule-based market signals, risk-sized trade plans and practice simulations. Educational tool, not investment advice.">
+<meta property="og:type" content="website">
+<!-- Google Search Console: paste the HTML-tag verification line here, inside <head>, when verifying this page. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#060912;--panel:#0e1422;--line:rgba(120,150,210,.16);--txt:#e6edf7;--dim:#9aa6bb;--cy:#22d3ee;--vi:#a78bfa}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.6 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{background:radial-gradient(900px 480px at 10% -10%,rgba(34,211,238,.12),transparent 60%),
+  radial-gradient(800px 440px at 100% 0%,rgba(167,139,250,.10),transparent 60%),var(--bg)}
+a{color:inherit}
+.wrap{max-width:1040px;margin:0 auto;padding:0 20px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 0}
+.brand{display:flex;align-items:center;gap:12px;font:700 18px "Space Grotesk",Inter,sans-serif;text-decoration:none}
+.brand svg{flex:none}
+.btn{display:inline-block;padding:12px 20px;border-radius:10px;font-weight:600;text-decoration:none;white-space:nowrap}
+.btn.primary{background:linear-gradient(135deg,#22d3ee,#818cf8 60%,#a78bfa);color:#05121a}
+.btn.ghost{border:1px solid var(--line);color:var(--txt)}
+.btn:focus-visible{outline:2px solid var(--cy);outline-offset:3px}
+.hero{padding:56px 0 36px}
+h1{font:700 clamp(32px,6vw,54px)/1.08 "Space Grotesk",Inter,sans-serif;margin:0 0 16px;letter-spacing:-.01em}
+h1 span{background:linear-gradient(90deg,var(--cy),var(--vi));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:18px;color:#c3cddd;max-width:640px;margin:0 0 28px}
+.cta{display:flex;gap:12px;flex-wrap:wrap}
+.markets{margin:28px 0 0;color:var(--dim);font-size:14px}
+h2{font:600 22px "Space Grotesk",Inter,sans-serif;margin:48px 0 16px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.card h3{margin:0 0 6px;font:600 16px "Space Grotesk",Inter,sans-serif}
+.card p{margin:0;color:var(--dim);font-size:14.5px}
+ol{padding-left:20px;color:#c3cddd}ol li{margin:6px 0}
+.note{margin:40px 0 0;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--dim);font-size:14px}
+footer{margin-top:56px;padding:22px 0 30px;border-top:1px solid var(--line);text-align:center;color:var(--dim);font-size:14px}
+@media (max-width:820px){.grid{grid-template-columns:1fr 1fr}}
+@media (max-width:560px){.grid{grid-template-columns:1fr}header .btn{display:none}.hero{padding-top:32px}.lead{font-size:16.5px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="./" aria-label="Candlewick home">
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><rect x="1" y="1" width="38" height="38" rx="11" fill="rgba(34,211,238,.07)" stroke="url(#g)" stroke-width="1.5"/><line x1="12" y1="10" x2="12" y2="29" stroke="#2dd4a0" stroke-width="1.5"/><rect x="9" y="14" width="6" height="10" rx="1.5" fill="#2dd4a0"/><line x1="20" y1="8" x2="20" y2="25" stroke="#f43f5e" stroke-width="1.5"/><rect x="17" y="11" width="6" height="9" rx="1.5" fill="#f43f5e"/><line x1="28" y1="13" x2="28" y2="32" stroke="url(#g)" stroke-width="1.5"/><rect x="25" y="16" width="6" height="12" rx="1.5" fill="url(#g)"/></svg>
+      Candlewick
+    </a>
+    <a class="btn ghost" href="https://nse-signal-desk.streamlit.app">Open the app</a>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Study the market <span>with a clear plan.</span></h1>
+      <p class="lead">Candlewick is a web app that scores stocks and other assets with fixed, published rules, suggests a position size for the risk you choose, and replays each trade idea on past price moves so you can see how it might have played out.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://nse-signal-desk.streamlit.app">Open Candlewick</a>
+        <a class="btn ghost" href="#how">How to get started</a>
+      </div>
+      <p class="markets">Covers Indian stocks · US stocks · ETFs · crypto · Nifty 50 and Sensex options · mutual funds</p>
+    </section>
+
+    <h2>What it does</h2>
+    <div class="grid">
+      <div class="card"><h3>Daily signals</h3><p>Each asset gets a 0-100 score from trend, momentum, news tone and, for stocks, fundamentals, with a Buy, Hold or Exit label.</p></div>
+      <div class="card"><h3>Position sizing</h3><p>Set your capital and risk per trade. Each idea shows an entry range, stop-loss, targets and a suggested quantity.</p></div>
+      <div class="card"><h3>Practice simulations</h3><p>A trade idea can be replayed thousands of times using the asset's own past daily moves, to show how often it reached the target or the stop.</p></div>
+      <div class="card"><h3>Index options</h3><p>Buy-call and buy-put plans for Nifty 50 and Sensex, with estimated prices, Greeks and a backtest of the entry rule.</p></div>
+      <div class="card"><h3>Mutual funds</h3><p>Open-ended funds compared on past returns, volatility and largest falls, with a SIP calculator.</p></div>
+      <div class="card"><h3>Your own records</h3><p>Holdings, watchlists and closed trades are saved to your account. Optional Telegram alerts can be linked.</p></div>
+    </div>
+
+    <h2 id="how">How to get started</h2>
+    <ol>
+      <li>Open <a href="https://nse-signal-desk.streamlit.app">nse-signal-desk.streamlit.app</a>.</li>
+      <li>Use it straight away as a guest (nothing is saved after you close the tab), or sign in with GitHub or an emailed login link to keep your portfolio and watchlist.</li>
+      <li>Pick a market, set your capital and risk in the sidebar, and review the signals.</li>
+    </ol>
+
+    <p class="note">Candlewick is an educational tool, not investment advice. Signals are rule-based and are often wrong, prices can be delayed, and past results do not predict future results. The app does not place orders. Check with your own research or a SEBI-registered professional before investing.</p>
+  </main>
+
+  <footer>The app was created by Sumil D'Cruz</footer>
+</div>
+</body>
+</html>
